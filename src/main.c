@@ -501,6 +501,9 @@ static void draw(void)
             bool ok = render_set_video(g.rnd, tex, w, h, tw, th, full);
             ID3D11Texture2D_Release(tex);
             if (ok && (w != g.vid_w || h != g.vid_h)) {
+                /* The first picture moves keyboard and pointer from Screen Sharing to the server
+                   (srv_input_on): nothing held on the old path may stay down there. */
+                if (g.vid_w == 0 && g.srv_input) release_input();
                 LOG("srv: picture %dx%d", w, h);
                 g.vid_w = w;
                 g.vid_h = h;
