@@ -36,6 +36,7 @@
 #define TIMER_AUTOSCALE 7     /* window size settled: fit the Mac-side scaling to it */
 #define TIMER_CLIP_RETRY 8    /* the clipboard could not be sent yet */
 #define TIMER_SRV_PTR  9      /* a pointer move held back for the remmacc server (16 ms) */
+#define TIMER_FX_BLINK 10     /* caret of the file panel's name field */
 #define AUTOSCALE_MS   500
 #define VIDEO_RESIZE_MS 1000  /* the server's video restarts on a new size: wait for the window to settle */
 #define BAR_SHOW_MS    300
@@ -94,6 +95,8 @@ static struct app {
     /* connection screen (connscreen.c), drawn by the renderer as a layer */
     connscreen *cs;
     bool cs_visible, cs_upload, cs_tracking;
+    /* file-transfer panel (filexfer.c), drawn as a layer over the dimmed picture */
+    bool fx_upload, fx_tracking;
     bool quitting;
     cs_mac macs[CS_MAX_MACS];
     int nmacs;
@@ -447,7 +450,7 @@ static void recreate_renderer(void)
     g.rnd = render_create(g.view, err, sizeof err);
     g.tex_w = g.tex_h = 0;
     g.need_full = true;
-    g.bar_upload = g.cs_upload = g.dim_upload = true;
+    g.bar_upload = g.cs_upload = g.dim_upload = g.fx_upload = true;
     if (!g.rnd) status_utf8(err);
     else render_set_filter(g.rnd, g.filter);
     if (video) srv_video_start();
@@ -456,6 +459,8 @@ static void recreate_renderer(void)
 static void bar_present(void);
 static void screen_present(void);
 static void pop_present(void);
+static void files_present(void);
+static void files_close(void);
 static void screen_open(void);
 
 static int cmp_float(const void *a, const void *b)
@@ -490,6 +495,7 @@ static void draw(void)
 {
     double t_oldest = 0, t_up = 0, t_pr;
     if (!g.rnd) return;
+    files_present();
     screen_present();
     bar_present();
     pop_present();
@@ -566,6 +572,7 @@ static const fsbar_item k_bar_items[] = {          /* full screen */
     { ID_CAPTURE_KEYS, FSBAR_ICON, L"", L"Cattura tasti di sistema (Win, Alt+Tab)", false },
     { ID_VIEW_ONLY, FSBAR_ICON, L"", L"Solo visualizzazione", false },
     { ID_CLIPBOARD, FSBAR_ICON, L"", L"Appunti condivisi con il Mac (testo formattato; immagini fino a 1 MB)", false },
+    { ID_FILES, FSBAR_ICON, L"\xE8B7", L"Trasferimento file tra questo PC e il Mac", false },
     { 0, FSBAR_SEP, NULL, NULL, false },
     { ID_SEND_CMD_TAB, FSBAR_ICON, L"", L"Invia Command+Tab", false },
     { ID_SEND_CMD_SPACE, FSBAR_ICON, L"", L"Invia Command+Spazio (Spotlight)", false },
@@ -586,6 +593,7 @@ static const fsbar_item k_dock_items[] = {         /* windowed: docked at the to
     { ID_CAPTURE_KEYS, FSBAR_ICON, L"", L"Cattura tasti di sistema (Win, Alt+Tab)", false },
     { ID_VIEW_ONLY, FSBAR_ICON, L"", L"Solo visualizzazione", false },
     { ID_CLIPBOARD, FSBAR_ICON, L"", L"Appunti condivisi con il Mac (testo formattato; immagini fino a 1 MB)", false },
+    { ID_FILES, FSBAR_ICON, L"\xE8B7", L"Trasferimento file tra questo PC e il Mac", false },
     { 0, FSBAR_SEP, NULL, NULL, false },
     { ID_SEND_CMD_TAB, FSBAR_ICON, L"", L"Invia Command+Tab", false },
     { ID_SEND_CMD_SPACE, FSBAR_ICON, L"", L"Invia Command+Spazio (Spotlight)", false },
@@ -618,8 +626,8 @@ static void bar_geom(int *x, int *y, int *w, int *h)
         fsbar_size(g.dock, w, h);
     } else {
         if (!g.bar) return;
+        fsbar_set_dock(g.bar, rc.right);        /* full width, as in the window (user, 2026-11-29) */
         fsbar_size(g.bar, w, h);
-        *x = (rc.right - *w) / 2;
         *y = g.bar_y;
     }
 }
@@ -790,6 +798,10 @@ static bool bar_mouse_move(int cx, int cy)
     } else if (g.bar_auto) {
         int x, y, w, h;
         bar_geom(&x, &y, &w, &h);
+        /* The bar is full width, but it opens only from the middle of the top edge, as before: the
+           corners are where the Mac's menu bar has its menus and status icons. */
+        x += MAX(0, (w - dpi_scale(1000)) / 2);
+        w = MIN(w, dpi_scale(1000));
         if (cy <= 1 && cx >= x && cx < x + w) {
             if (!g.bar_show_pending) { SetTimer(g.view, TIMER_BAR_SHOW, BAR_SHOW_MS, NULL); g.bar_show_pending = true; }
         } else if (g.bar_show_pending) {
@@ -1293,6 +1305,8 @@ static void bar_sync(void)
         fsbar_set_enabled(b, ID_SEND_CMD_SPACE, g.connected && !g.view_only);
         fsbar_set_enabled(b, ID_SEND_MISSION, g.connected && !g.view_only);
         fsbar_set_enabled(b, ID_REFRESH, g.connected);
+        fsbar_set_enabled(b, ID_FILES, g.connected && g.srv_ok && g.srv_level >= RMCP_LEVEL_STEP3);
+        fsbar_set_checked(b, ID_FILES, fx_visible());
     }
     bar_redraw();
 }
@@ -1658,7 +1672,7 @@ static void disconnect(void)
     if (!g.client) return;
     release_input();
     srv_video_stop(false);    /* the server's session goes with this connection */
-    fx_close();               /* and the file transfer with it */
+    files_close();            /* and the file transfer with it */
     g.srv_ok = false;
     g.srv_level = 0;
     g.srv_ndisp = 0;
@@ -1982,7 +1996,7 @@ static void screen_present(void)
     int x, y, w, h;
     if (!g.rnd || !g.cs) return;
     render_set_clear(g.rnd, g.connected ? 0 : CV_BACKDROP);
-    if (g.recon && !g.cs_visible && g.recon_card) {
+    if ((g.recon && !g.cs_visible && g.recon_card) || fx_visible()) {
         RECT rc;
         int top = dock_height();
         GetClientRect(g.view, &rc);
@@ -1991,6 +2005,8 @@ static void screen_present(void)
             g.dim_upload = !render_set_layer(g.rnd, LAYER_DIM, &dim, 1, 1);
         }
         render_place_layer_sized(g.rnd, LAYER_DIM, true, 0, top, rc.right, MAX(1, (int)rc.bottom - top));
+    }
+    if (g.recon && !g.cs_visible && g.recon_card) {
         recon_geom(&x, &y, &w, &h);
         if (notice_dirty(g.recon_card) || g.cs_upload) {
             const u32 *px = notice_render(g.recon_card, &w, &h);
@@ -2000,7 +2016,7 @@ static void screen_present(void)
         g.panel_is_recon = true;
         return;
     }
-    render_place_layer(g.rnd, LAYER_DIM, false, 0, 0);
+    if (!fx_visible()) render_place_layer(g.rnd, LAYER_DIM, false, 0, 0);
     if (g.panel_is_recon) { g.panel_is_recon = false; g.cs_upload = true; }   /* the layer holds the card */
     if (!g.cs_visible) { render_place_layer(g.rnd, LAYER_PANEL, false, 0, 0); return; }
     screen_geom(&x, &y, &w, &h);
@@ -2093,6 +2109,86 @@ static void screen_mouse(UINT msg, int vx, int vy)
         g.cs_tracking = TrackMouseEvent(&t) != 0;
     }
     screen_action(cs_mouse(g.cs, msg, vx - x, vy - y, &arg), arg);
+}
+
+/* ---- file-transfer panel (filexfer.c): over the dimmed picture; keyboard and mouse stay on the PC ---- */
+
+static void files_geom(int *x, int *y, int *w, int *h)
+{
+    RECT rc;
+    int top = dock_height(), m = dpi_scale(g.fullscreen ? 28 : 14);
+    GetClientRect(g.view, &rc);
+    *w = MIN(MAX(1, (int)rc.right - 2 * m), dpi_scale(1680));
+    *h = MIN(MAX(1, (int)rc.bottom - top - 2 * m), dpi_scale(1000));
+    *x = ((int)rc.right - *w) / 2;
+    *y = top + ((int)rc.bottom - top - *h) / 2;
+}
+
+static void files_present(void)
+{
+    int x, y, w, h;
+    if (!fx_visible()) { render_place_layer(g.rnd, LAYER_FILES, false, 0, 0); return; }
+    files_geom(&x, &y, &w, &h);
+    fx_set_size(w, h);
+    if (fx_dirty() || g.fx_upload) {
+        int rw, rh;
+        const u32 *px = fx_render(&rw, &rh);
+        g.fx_upload = !px || !render_set_layer(g.rnd, LAYER_FILES, px, rw, rh);
+    }
+    render_place_layer(g.rnd, LAYER_FILES, true, x, y);
+}
+
+static void files_show(void)
+{
+    char h[256];
+    if (!g.client || !g.connected || !g.srv_ok || g.srv_level < RMCP_LEVEL_STEP3) return;
+    to_utf8(g.host, h, sizeof h);
+    release_input();                    /* nothing stays pressed on the Mac while the panel has the keys */
+    fx_open(g.main, h, (int)GetDpiForWindow(g.main));
+    g.fx_upload = true;
+    DragAcceptFiles(g.view, TRUE);
+    SetTimer(g.view, TIMER_FX_BLINK, GetCaretBlinkTime(), NULL);
+    SetFocus(g.view);
+    bar_sync();
+    draw();
+}
+
+static void files_hide(void)
+{
+    fx_hide();
+    DragAcceptFiles(g.view, FALSE);
+    KillTimer(g.view, TIMER_FX_BLINK);
+    g.fx_tracking = false;
+    bar_sync();
+    draw();
+}
+
+static void files_close(void)
+{
+    fx_close();
+    if (g.view) { DragAcceptFiles(g.view, FALSE); KillTimer(g.view, TIMER_FX_BLINK); }
+}
+
+static void files_action(int a)
+{
+    switch (a) {
+    case FX_HIDE: files_hide(); break;
+    case FX_SHOW: files_show(); break;
+    case FX_NOTE: bar_note(fx_note(), 8000); draw(); break;
+    case FX_REDRAW: draw(); break;
+    default: break;
+    }
+}
+
+static void files_mouse(UINT msg, int vx, int vy, WPARAM wp)
+{
+    int x, y, w, h;
+    files_geom(&x, &y, &w, &h);
+    if (msg == WM_MOUSEMOVE && !g.fx_tracking) {
+        TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, g.view, 0 };
+        g.fx_tracking = TrackMouseEvent(&t) != 0;
+    }
+    files_action(fx_mouse(msg, vx - x, vy - y, wp));
 }
 
 /* Windows clipboard to the Mac; retried in a second if it could not go yet (session not up, clipboard busy). */
@@ -2342,7 +2438,7 @@ static void send_wheel(int mx, int my, int dx, int dy)
 
 static LRESULT CALLBACK ll_keyboard(int code, WPARAM wp, LPARAM lp)
 {
-    if (code == HC_ACTION && g.capture && g.client && g.connected && !g.cs_visible && !g.recon && GetForegroundWindow() == g.main) {
+    if (code == HC_ACTION && g.capture && g.client && g.connected && !g.cs_visible && !g.recon && !fx_visible() && GetForegroundWindow() == g.main) {
         const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
         bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
         bool alt = (k->flags & LLKHF_ALTDOWN) != 0;
@@ -2399,6 +2495,16 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetCursor(LoadCursorW(NULL, k == CS_CURSOR_IBEAM ? IDC_IBEAM : k == CS_CURSOR_HAND ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
+        if (LOWORD(lp) == HTCLIENT && fx_visible()) {
+            POINT pt;
+            int x, y, w, h, k = FX_CURSOR_ARROW;
+            if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
+                files_geom(&x, &y, &w, &h);
+                if (pt.x >= x && pt.y >= y && pt.x < x + w && pt.y < y + h) k = fx_cursor(pt.x - x, pt.y - y);
+            }
+            SetCursor(LoadCursorW(NULL, k == FX_CURSOR_IBEAM ? IDC_IBEAM : k == FX_CURSOR_HAND ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
         if (LOWORD(lp) == HTCLIENT && g.recon) {
             SetCursor(LoadCursorW(NULL, IDC_ARROW));
             return TRUE;
@@ -2417,6 +2523,11 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (bar_mouse_move((short)LOWORD(lp), (short)HIWORD(lp))) return 0;
         if (g.cs_visible) { screen_mouse(WM_MOUSEMOVE, (short)LOWORD(lp), (short)HIWORD(lp)); return 0; }
         if (g.recon) { recon_mouse(WM_MOUSEMOVE, (short)LOWORD(lp), (short)HIWORD(lp)); return 0; }
+        if (fx_visible()) {
+            files_mouse(WM_MOUSEMOVE, (short)LOWORD(lp), (short)HIWORD(lp), wp);
+            if (was_on_bar) SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, HTCLIENT);
+            return 0;
+        }
         send_pointer((short)LOWORD(lp), (short)HIWORD(lp), false);
         if (was_on_bar) SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, HTCLIENT);
         return 0;
@@ -2424,7 +2535,9 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         g.bar_tracking = false;
         g.cs_tracking = false;
+        g.fx_tracking = false;
         if (g.cs_visible) screen_mouse(WM_MOUSELEAVE, 0, 0);
+        else if (fx_visible()) files_mouse(WM_MOUSELEAVE, 0, 0, 0);
         if (g.pop_open) { menu_set_hover(g.pop, 0, false); if (menu_dirty(g.pop)) draw(); }
         if (cur_bar() && !g.bar_press) {
             fsbar_set_hover(cur_bar(), 0, false);
@@ -2436,6 +2549,7 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == TIMER_AUTOSCALE) { KillTimer(hwnd, TIMER_AUTOSCALE); autoscale_apply(); }
         else if (wp == TIMER_SRV_PTR) { KillTimer(hwnd, TIMER_SRV_PTR); srvs_pointer_flush(g.srv); }
         else if (wp == TIMER_CS_BLINK) { if (g.cs_visible && cs_blink(g.cs) == CS_REDRAW) draw(); }
+        else if (wp == TIMER_FX_BLINK) files_action(fx_blink());
         else bar_timer(wp);
         return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
@@ -2455,6 +2569,11 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) screen_mouse(msg, (short)LOWORD(lp), (short)HIWORD(lp));
             return 0;
         }
+        if (fx_visible()) {    /* the panel is modal: nothing reaches the Mac */
+            if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN)
+                files_mouse(msg, (short)LOWORD(lp), (short)HIWORD(lp), wp);
+            return 0;
+        }
         if (down) { g.buttons |= bit; SetCapture(hwnd); }
         else { g.buttons &= (u8)~bit; if (!g.buttons) ReleaseCapture(); }
         send_pointer((short)LOWORD(lp), (short)HIWORD(lp), true);
@@ -2466,6 +2585,12 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (pop_hit(pt.x, pt.y) != MENU_OUTSIDE) return 0;
         if (bar_interactive() && bar_hit(pt.x, pt.y) != FSBAR_OUTSIDE) return 0;
         if (g.cs_visible || g.recon) return 0;
+        if (fx_visible()) {
+            int x, y, w, h;
+            files_geom(&x, &y, &w, &h);
+            if (msg == WM_MOUSEWHEEL) files_action(fx_wheel(pt.x - x, pt.y - y, GET_WHEEL_DELTA_WPARAM(wp)));
+            return 0;
+        }
         if (msg == WM_MOUSEWHEEL)
             send_wheel(pt.x, pt.y, 0, GET_WHEEL_DELTA_WPARAM(wp));
         else
@@ -2506,6 +2631,11 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                            (GetKeyState(VK_SHIFT) & 0x8000) != 0), 0);
             return 0;
         }
+        if (fx_visible()) {
+            if (down) files_action(fx_key((UINT)wp, (GetKeyState(VK_CONTROL) & 0x8000) != 0, (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                                          msg == WM_SYSKEYDOWN || (GetKeyState(VK_MENU) & 0x8000) != 0));
+            return 0;
+        }
         if (g.client && g.connected && !g.view_only) {
             key_dispatch(hwnd, (UINT)wp, lp, down);
             return 0;
@@ -2513,7 +2643,7 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
     case WM_APP_HOOKKEY:
-        if (g.client && g.connected && !g.view_only && !g.cs_visible)
+        if (g.client && g.connected && !g.view_only && !g.cs_visible && !fx_visible())
             key_dispatch(hwnd, (UINT)(wp & 0xffff), lp, (wp & 0x10000u) != 0);
         return 0;
     case WM_CHAR: case WM_SYSCHAR: case WM_DEADCHAR: case WM_SYSDEADCHAR:
@@ -2521,10 +2651,25 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (msg == WM_CHAR) screen_action(cs_char(g.cs, (wchar_t)wp), 0);
             return 0;
         }
+        if (fx_visible()) {
+            if (msg == WM_CHAR) files_action(fx_char((wchar_t)wp));
+            return 0;
+        }
         if (g.connected) return 0;
         break;
     case WM_KILLFOCUS:
         release_input();
+        return 0;
+    case WM_DROPFILES:             /* files from Explorer onto the panel's Mac side */
+        if (fx_visible()) {
+            POINT pt;
+            int x, y, w, h;
+            DragQueryPoint((HDROP)wp, &pt);
+            files_geom(&x, &y, &w, &h);
+            files_action(fx_drop((HDROP)wp, pt.x - x, pt.y - y));
+        } else {
+            DragFinish((HDROP)wp);
+        }
         return 0;
     default:
         break;
@@ -2606,12 +2751,10 @@ static void on_command(int id)
         bar_note(g.audio_mode == RMCP_AUDIO_CLIENT ? L"Audio del Mac sul PC (il Mac resta in silenzio)"
                  : g.audio_mode == RMCP_AUDIO_BOTH ? L"Audio del Mac sul PC e sul Mac" : L"Audio del Mac spento", BAR_NOTE_MS);
         break;
-    case ID_FILES: {
-        char h[256];
-        to_utf8(g.host, h, sizeof h);
-        if (g.srv_ok && g.srv_level >= RMCP_LEVEL_STEP3) fx_open(g.main, h);
+    case ID_FILES:            /* the bar button and the menu: open or close the panel */
+        if (fx_visible()) files_hide();
+        else files_show();
         break;
-    }
     case ID_CLIPBOARD:
         g.clip_on = !g.clip_on;
         settings_save();
@@ -2714,6 +2857,11 @@ static void on_command(int id)
 
 static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg >= FX_MSG_FIRST && msg <= FX_MSG_LAST) {      /* the file panel's worker */
+        LRESULT r;
+        files_action(fx_wndmsg(msg, wp, lp, &r));
+        return r;
+    }
     switch (msg) {
     case WM_CREATE: {
         char err[256];
@@ -2829,6 +2977,8 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g.dock) fsbar_set_dpi(g.dock, (int)HIWORD(wp));
         if (g.pop) { pop_close(); menu_set_dpi(g.pop, (int)HIWORD(wp)); }
         if (g.recon_card) notice_set_dpi(g.recon_card, (int)HIWORD(wp));
+        fx_set_dpi((int)HIWORD(wp));
+        g.fx_upload = true;
         compute_dst();
         return 0;
     }
@@ -2969,10 +3119,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         /* Ctrl+N is local only while not connected (otherwise it belongs to the Mac). */
         if (!g.connected && TranslateAcceleratorW(g.main, accel, &m)) continue;
-        if (fx_dialog_message(&m)) continue;        /* Tab and the keys of the file-transfer window */
         /* While connected, keys of the view are translated by keymap.c, never by Windows:
            this keeps dead-key state out of the kernel and avoids WM_CHAR traffic. */
-        if (!(g.connected && !g.cs_visible && m.hwnd == g.view)) TranslateMessage(&m);
+        if (!(g.connected && !g.cs_visible && !fx_visible() && m.hwnd == g.view)) TranslateMessage(&m);
         DispatchMessageW(&m);
     }
     if (g.kbhook) UnhookWindowsHookEx(g.kbhook);

@@ -13,7 +13,7 @@ The plan is in [SERVER.md](SERVER.md). Steps 1a–1d are in [SERVER_STEP1.md](SE
 - **Audio**: as proposed. Sound on the client by default, not on the Mac; on the Mac too only when that option is chosen.
 - **File transfer**: a small two-panel window, Midnight Commander style.
   - The Mac side: the home folder and the volumes the user has mounted.
-  - The Windows side: the local drives (not network ones).
+  - The Windows side: the local drives (not network ones). Since 2026-11-29: only the user's standard folders (see "Drawn file panel").
   - Copy both ways and new folder only; no delete, no rename.
   - A preview: the details of a file, and the text of a text file.
 - **Safety net**: a copy of the sources and of the previous client is in `..\remmacc_backup_20261128_pre_step3` (`remmacc_pre_step3.exe` included).
@@ -136,10 +136,8 @@ The clipboard payload is a sequence of `u8 kind, u32 len, bytes`, each kind at m
   - requests of 60 KB, or 16 KB when the base round trip is over 60 ms;
   - a window of 64 KB – 16 MB that shrinks by a quarter when the round trip grows by more than 100 ms over the lowest one seen, so the video and the input keep their share of the link.
 
-**`filexfer.c`** (the window).
-- Standard Windows controls: owner-data lists with system icons, local root combo (profile, Desktop, Documents, Downloads, local drives) and Mac root combo (Inizio, volumes).
-- Buttons, a progress bar with speed and **Interrompi**.
-- Keys: `F5` copy, `F7` new folder, `F3` or `Enter` preview, `Backspace` up, `Tab` to the other panel, `Ctrl+R` refresh, `Ctrl+A` select all.
+**`filexfer.c`** (the panel). Until 2026-11-29 a separate window with standard Windows controls; since then drawn over the view (see "Drawn file panel" below).
+- Keys: `F5` copy, `F7` new folder, `F3` preview, `Enter` open, `Backspace` up, `Tab` to the other panel, `Ins`/`Space` mark, `Ctrl+R` refresh, `Ctrl+A` mark all, `Esc` close.
 - Files dragged from Explorer onto the Mac panel are copied there.
 - The Mac side runs on a worker thread with its own connection: it pings every 10 s and reconnects by itself after a drop.
 
@@ -213,6 +211,56 @@ The Mac code (`clip.m`, `audio.m`, `server.c`) cannot be compiled here. `files.c
 - Still to check: Accessibility for remmaccd (input went through Screen Sharing), clipboard Mac → PC (nothing sent by the server), the list of volumes.
 
 **2026-11-29 08:34–08:41 (rebuild with the audio fix).** Screen Recording was refused at every connection, and macOS asked again each time on behalf of "server", the binary's folder. The fix is the app bundle: see [SERVER_APP.md](SERVER_APP.md), which also replaces the build steps above (`remmaccd install` no longer exists).
+
+## Drawn file panel (2026-11-29, first version awaiting the user's test)
+
+**Why (user).** The window used standard Windows controls. In full screen the only way to reach it was to minimise the remote screen. The user also found the PC side too open: it showed every local drive. The panel will also hold step 4's screenshots and recordings.
+
+**User decisions.**
+- Drawn from scratch with the canvas and Direct3D, like the bars, with no Windows controls. The look: a terminal, but modern.
+- This PC: only the user's standard folders for now. The Mac side stays as it is: home and the volumes under /Volumes, and macOS asks for each protected folder or volume.
+
+**How it is made.**
+- **Where:** a layer of its own (`LAYER_FILES`, under the connection screen, the bar and the menu) over the dimmed picture, in the window or in full screen.
+- **Input:** keyboard and mouse stay on the PC while it is open. The low-level hook stops grabbing keys, so Alt+Tab and the Windows key work normally.
+- **Look:**
+  - Cascadia Mono (Consolas where it is missing) on a dark card;
+  - each panel has a tag (PC / MAC), its root as a chip that opens the list of roots, and the folder as a prompt (`pc › Documenti\progetti`, `mac › ~/Documents`);
+  - columns: name, size, date (`yyyy-mm-dd hh:mm`); folders in blue, as `name/`;
+  - marked entries in yellow with a dot, as in Midnight Commander;
+  - a status line with the progress bar and **Interrompi**, and a bar of function keys, which can also be clicked.
+- **Dialogs, drawn too:** the list of roots, the new folder's name, the question about a file that already exists (with "the same for the others"), and the preview (details, then the text with line numbers, which scrolls).
+
+**Keys and mouse.**
+
+| Key or action | What it does |
+|---|---|
+| `Tab` | the other panel |
+| `Enter` | opens a folder, previews a file |
+| `Backspace` / `←` | up |
+| `→` | into a folder |
+| `Ins` / `Space`, right click, `Ctrl`+click, `Shift`+click or `Shift`+arrows | mark entries |
+| `Ctrl+A` | mark all, or unmark all |
+| a letter | jumps to the next name that starts with it |
+| `F3` | preview |
+| `F5` | copy the marked entries (or the one under the cursor) to the other side |
+| `F7` | new folder |
+| `Ctrl+R` | refresh, and retry the Mac when it is not connected |
+| `Alt+F1` / `Alt+F2` | the roots of the PC / of the Mac |
+| `Esc` / `F10` | close |
+| wheel | scrolls |
+| double click | opens |
+
+**From the bar (user, 2026-11-29).** A folder button next to the clipboard one opens and closes the panel, and stays lit while the panel is open. The full-screen bar is now full width like the docked one. It still opens only from the middle of the top edge (1000 points at most), so the Mac's menus and status icons stay reachable.
+
+**Closing only hides it.** The Mac connection and a copy go on. A question about an existing file reopens the panel. The result of a copy that ends meanwhile appears on the bar.
+
+**This PC.**
+- **The roots:** Desktop, Documents, Downloads, Pictures, Music, Videos (KNOWNFOLDERID, also when redirected to OneDrive). It is never possible to go above them.
+- **No links:** links and junctions are no longer listed, nor taken in a folder copy, so they cannot lead out of these folders. OneDrive placeholders (also reparse points) stay, as ordinary files.
+- **Dragging from Explorer** onto the Mac panel still copies whatever the user drags: an explicit choice.
+
+**Checked here.** The client builds without warnings and every Windows test passes. The panel was rendered offline to images: both panels, marks, the root list, the name dialog, the question. **Not tried yet with the Mac.**
 
 ## Risks and open points
 

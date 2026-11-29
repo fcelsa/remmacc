@@ -54,13 +54,14 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
   - **Turning it off.** ⋯ *Usa il server remmacc (immagine e input)* turns it off. *Dimentica il server remmacc* removes the pairing.
 
 **Interface.** There is no Windows menu, toolbar or status bar: everything is drawn in Direct3D in the same dark style (`canvas.c`), as layers over the remote picture.
-- **The bar.** In a window it is docked at the top, above the picture. In full screen the same bar slides down from the top edge (below).
+- **The bar.** In a window it is docked at the top, above the picture. In full screen the same full-width bar slides down from the top edge (below).
   - Left: a dot for the connection quality, then the host, updates/s and Mbit/s ("· area pointer" in focus mode), messages (connecting, connected again…) for 5 s, or the name of the hovered button.
     - The dot comes from flow control: **green** while the pacing interval stays within 1.5× the frame time at the chosen fps, **amber** up to 4× ("rete lenta"), **red** above that or while reconnecting ("rete molto lenta"). Auto or a stronger reduction usually brings it back to green.
   - Buttons:
     - **⋯** opens the menu;
     - **Display n/m ▾** picks the Mac display to show (enabled when the Mac has more than one);
-    - toggles: Ctrl as ⌘, capture system keys, view only;
+    - toggles: Ctrl as ⌘, capture system keys, view only, shared clipboard;
+    - **file transfer** (the folder icon): opens or closes the file panel, with a server that has it;
     - send ⌘Tab, Spotlight, Mission Control; refresh;
     - full screen, disconnect.
 - **The ⋯ menu** holds everything else. Choices are rows of chips rather than submenus:
@@ -91,8 +92,8 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
 | *Pointer first during animations* (⋯) | focus mode, see below; on by default, `--no-focus` turns it off |
 | *What you type first* (⋯, experimental) | input first, see below; off by default, `--input-first` turns it on |
 
-**Full-screen bar** (`fsbar.c`). In full screen the bar is hidden and slides down from the top edge.
-- It opens when the pointer rests for 0.3 s at the top edge, inside the bar's width (the centre of the screen). The Mac's menus at the left and its status icons at the right stay reachable.
+**Full-screen bar** (`fsbar.c`). In full screen the bar is hidden and slides down from the top edge, across the whole width (user, 2026-11-29).
+- It opens when the pointer rests for 0.3 s at the top edge, in its central part (1000 points wide at most). The Mac's menus at the left and its status icons at the right stay reachable.
 - It also opens with `Ctrl+Alt+Home`. It closes 0.7 s after the pointer leaves it, unless pinned. It has pin and minimise buttons too.
 - Status messages open it for 5 s.
 - *Full-screen bar from the top edge* in the ⋯ menu turns the automatic opening off; `Ctrl+Alt+Home` still works.
@@ -141,10 +142,10 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
 - Playback on the default output device (WASAPI, shared mode), following it when it changes. A ~60 ms jitter buffer refills after a gap and drops the excess after a burst, so the delay stays short. After 3 s without sound the device is let go.
 - macOS asks once for **System Audio Recording** for remmaccd (Privacy & Security). The bar shows "audio AAC" while sound arrives.
 
-**File transfer** (`filexfer.c`, `fxeng.c`; on the Mac `files.c`; step 3, with the server): **⋯ menu → Trasferimento file…** opens a two-panel window, this PC on the left and the Mac on the right.
-- **Copy both ways** (buttons, `F5` from the active panel, or drag files from Explorer onto the Mac panel) and **new folder** (`F7`). Nothing is deleted or renamed (user, 2026-11-28).
+**File transfer** (`filexfer.c`, `fxeng.c`; on the Mac `files.c`; step 3, with the server): **⋯ menu → Trasferimento file…** opens a two-panel file manager drawn over the remote screen (also in full screen), this PC on the left and the Mac on the right, with a terminal look. `Esc` hides it; a copy goes on.
+- **Copy both ways** (`F5` from the active panel, the clickable key bar, or drag files from Explorer onto the Mac panel) and **new folder** (`F7`). Nothing is deleted or renamed (user, 2026-11-28).
 - **Preview** (`F3`, or `Enter` on a file): name, path, type, size, date, and the first 64 KB of a text file (UTF-8, UTF-16 or Windows-1252); other files show the details only.
-- **Only the user's space.** On the Mac: the home folder and the volumes mounted under /Volumes (external disks, shares). Every path is checked by syntax (absolute, no `.` or `..`) and, resolved with its links, against those roots; a link that leads outside is not shown and cannot be opened. On the PC: the local drives (no network drives), with shortcuts to the profile, Desktop, Documents and Downloads.
+- **Only the user's space.** On the Mac: the home folder and the volumes mounted under /Volumes (external disks, shares). Every path is checked by syntax (absolute, no `.` or `..`) and, resolved with its links, against those roots; a link that leads outside is not shown and cannot be opened. On the PC: only the user's standard folders (Desktop, Documents, Downloads, Pictures, Music, Videos), never above them, and no links or junctions.
 - Folders are copied whole and merged into an existing one. A file that exists is **replaced, kept alongside** ("name (2).ext") **or skipped**, as you answer (optionally for all). Each file is written under a hidden temporary name and gets its own only when complete: a cancelled or failed copy leaves nothing behind. Modification times are kept.
 - The panels hide hidden names (`.` files, Windows hidden and system files); folder copies take hidden files too (`.git`…), but not Windows system files (`desktop.ini`, `Thumbs.db`), links, or the Mac's own clutter (`.DS_Store`, `._` files).
 - Its own encrypted connection to the server (Noise, the same pairing), so a big copy never sits in front of the video or the input. Data flows in 60 KB requests (16 KB on a slow link) kept in flight up to a window that shrinks when the round trip grows by more than 100 ms. The progress bar shows files, bytes and speed; **Interrompi** stops at once.
@@ -196,7 +197,7 @@ src/
   clipsync.c      Windows clipboard <-> Mac through the server or Screen Sharing: delayed rendering, guards, worker thread
   audio.c         the Mac's sound: AAC decoder (Media Foundation), WASAPI playback with a small jitter buffer
   fxeng.c         file-transfer engine: requests to files.c, Windows files, copies both ways with flow control
-  filexfer.c      the file-transfer window: two panels, copy, new folder, preview, drag and drop
+  filexfer.c      the file-transfer panel, drawn over the view: two panels, copy, new folder, preview, drag and drop
   img.c           WIC image conversions: decode, PNG encode, DIB <-> PNG, with size bounds
   menu.c          drawn popup menus (the ⋯ menu, display picker): actions, toggles, rows of chips
   keymap.c        VK -> X11 keysym (Screen Sharing) or scan code -> macOS key code (server); AltGr, Ctrl/Cmd swap

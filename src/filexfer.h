@@ -1,18 +1,55 @@
 /*
- * The file-transfer window (step 3): this PC on the left, the Mac on the right, as in a
- * two-panel file manager. Copy either way (F5 or the buttons, or drag files from Explorer onto the
- * Mac panel), new folder (F7), preview (F3: details, and the text of a text file). Nothing is
- * deleted or renamed (user, 2026-11-28).
+ * The file-transfer panel (step 3; drawn over the view since 2026-11-29): this PC on the left, the
+ * Mac on the right, as in a two-panel file manager with a terminal look. It is drawn with the
+ * canvas like the bars, so it works in full screen too, without leaving the remote screen.
  *
- * The Mac side is the remmacc server's files.c on a connection of its own, run by a worker
- * thread (fxeng.c); the PC side shows the local drives (no network drives). UI thread only.
+ *   - Copy either way (F5), new folder (F7), preview (F3: details, and the text of a text file).
+ *     Nothing is deleted or renamed (user, 2026-11-28). Files dragged from Explorer onto the Mac
+ *     panel are copied there.
+ *   - This PC: only the user's standard folders (Desktop, Documents, Downloads, Pictures, Music,
+ *     Videos), never above them, and no links or junctions (user, 2026-11-29).
+ *   - The Mac: the server's roots (home and the volumes), through its files.c on a connection of
+ *     its own, run by a worker thread (fxeng.c).
+ *   - Closing the panel (Esc) only hides it: a copy goes on, and comes back to ask about a file
+ *     that already exists. fx_close stops everything (disconnect, quit).
+ *
+ * UI thread only. The worker posts FX_MSG_* to the notify window, which hands them to fx_wndmsg.
  */
 #ifndef REMMACC_FILEXFER_H
 #define REMMACC_FILEXFER_H
 #include "common.h"
+#include <shellapi.h>
 
-void fx_open(HWND owner, const char *host);   /* opens it, or brings it to the front */
-void fx_close(void);                          /* stops a copy in progress and closes it */
-bool fx_dialog_message(MSG *m);               /* from the message loop: keyboard navigation */
+#define FX_MSG_FIRST (WM_APP + 40)
+#define FX_MSG_LAST  (WM_APP + 42)
+
+/* What the caller does after an input or a message. */
+enum { FX_NONE, FX_REDRAW, FX_HIDE, FX_SHOW, FX_NOTE };
+enum { FX_CURSOR_ARROW, FX_CURSOR_HAND, FX_CURSOR_IBEAM };
+
+void fx_open(HWND notify, const char *host, int dpi);   /* shows the panel (a new Mac: starts over) */
+void fx_hide(void);                                     /* hidden; the connection and a copy go on */
+void fx_close(void);                                    /* stops everything and frees it */
+bool fx_visible(void);
+bool fx_copying(void);
+
+void fx_set_dpi(int dpi);
+void fx_set_size(int w, int h);                         /* pixels, chosen by the caller */
+bool fx_dirty(void);
+const u32 *fx_render(int *w, int *h);
+
+/* Input in panel coordinates; each returns FX_NONE, FX_REDRAW or FX_HIDE. */
+int fx_mouse(UINT msg, int x, int y, WPARAM wp);
+int fx_wheel(int x, int y, int delta);
+int fx_key(UINT vk, bool ctrl, bool shift, bool alt);
+int fx_char(wchar_t ch);
+int fx_blink(void);                                     /* caret tick (name field) */
+int fx_cursor(int x, int y);
+int fx_drop(HDROP d, int x, int y);                     /* files from Explorer; frees d */
+
+/* FX_MSG_* from the worker: FX_REDRAW, FX_SHOW (a question while hidden) or FX_NOTE (a copy
+   ended while hidden: fx_note() has the text). *res is the message's result. */
+int fx_wndmsg(UINT msg, WPARAM wp, LPARAM lp, LRESULT *res);
+const wchar_t *fx_note(void);
 
 #endif

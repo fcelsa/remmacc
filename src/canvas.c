@@ -41,13 +41,19 @@ static void free_fonts(canvas *c)
 
 bool cv_set_dpi(canvas *c, int dpi)
 {
-    static int have_fluent = -1;
+    static int have_fluent = -1, have_cascadia = -1;
+    const wchar_t *mono;
     if (dpi < 48) dpi = 96;
     c->dpi = dpi;
     if (!c->dc && !(c->dc = CreateCompatibleDC(NULL))) return false;
     if (c->font_dpi == dpi) return true;
     free_fonts(c);
     if (have_fluent < 0) have_fluent = font_exists(L"Segoe Fluent Icons");
+    if (have_cascadia < 0) have_cascadia = font_exists(L"Cascadia Mono");
+    mono = have_cascadia ? L"Cascadia Mono" : L"Consolas";
+    c->font[CV_FONT_MONO] = make_font(mono, cv_s(c, 13), FW_NORMAL);
+    c->font[CV_FONT_MONO_BOLD] = make_font(mono, cv_s(c, 13), FW_SEMIBOLD);
+    c->font[CV_FONT_MONO_SMALL] = make_font(mono, cv_s(c, 12), FW_NORMAL);
     c->font[CV_FONT_TEXT] = make_font(L"Segoe UI", cv_s(c, 14), FW_NORMAL);
     c->font[CV_FONT_SMALL] = make_font(L"Segoe UI", cv_s(c, 12), FW_NORMAL);
     c->font[CV_FONT_BAR] = make_font(L"Segoe UI", cv_s(c, 13), FW_NORMAL);

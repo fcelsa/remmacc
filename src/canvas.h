@@ -9,6 +9,7 @@
 #include "common.h"
 
 enum { CV_FONT_TEXT, CV_FONT_SMALL, CV_FONT_BAR, CV_FONT_BOLD, CV_FONT_TITLE, CV_FONT_ICON, CV_FONT_SYMBOL,
+       CV_FONT_MONO, CV_FONT_MONO_BOLD, CV_FONT_MONO_SMALL,      /* Cascadia Mono, or Consolas (file panel) */
        CV_FONTS };
 
 /* Shared dark palette (0xAARRGGBB, not premultiplied). */

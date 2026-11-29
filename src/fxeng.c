@@ -282,6 +282,15 @@ int fxe_read_head(fxe *e, const char *path, uint8_t *buf, size_t cap, size_t *go
 
 /* ---------- Windows side ---------- */
 
+/* A link or junction, which leads somewhere else on the disk: never listed nor followed. A cloud
+   placeholder (OneDrive files on demand) is a reparse point too, but an ordinary file or folder. */
+static bool is_link(const WIN32_FIND_DATAW *fd)
+{
+    DWORD t = fd->dwReserved0;
+    if (!(fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    return (t & 0xFFFF0FFFu) != 0x9000001Au && t != 0x80000021u;      /* IO_REPARSE_TAG_CLOUD_*, _ONEDRIVE */
+}
+
 int fx_local_list(const wchar_t *dir, fx_list *out)
 {
     wchar_t pat[FX_LPATH + 8], lb[FX_LPATH + 16];
@@ -298,6 +307,7 @@ int fx_local_list(const wchar_t *dir, fx_list *out)
         ULARGE_INTEGER sz;
         if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
         if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) || fd.cFileName[0] == L'.') continue;   /* as on the Mac */
+        if (is_link(&fd)) continue;
         sz.LowPart = fd.nFileSizeLow;
         sz.HighPart = fd.nFileSizeHigh;
         if (!list_add(out, fd.cFileName, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
@@ -427,7 +437,7 @@ static void plan_local(fx_job *j, plan *p, const wchar_t *lrel, const char *rrel
         ULARGE_INTEGER sz;
         if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
         /* hidden content goes too (.git...), not system files (desktop.ini, Thumbs.db), links or our temporary files */
-        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) || is_link(&fd)) continue;
         if (wcslen(fd.cFileName) > 13 && !wcscmp(fd.cFileName + wcslen(fd.cFileName) - 13, L".remmacc-part")) continue;
         wjoin(cl, ARRAY_LEN(cl), lrel, fd.cFileName);
         if (!rjoin(cr, sizeof cr, rrel, fd.cFileName)) { j->files_failed++; set_error(j, cl, L"nome non valido sul Mac"); continue; }

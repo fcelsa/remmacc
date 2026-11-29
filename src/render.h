@@ -15,8 +15,8 @@ void render_set_filter(renderer *r, int filter);
 /* Draws the texture into dst (client coords, letterboxed by the caller) and presents. */
 bool render_present(renderer *r, const rect_t *dst);       /* false = device lost */
 /* UI layers drawn at 1:1 over the frame, lowest index first (premultiplied BGRA; px NULL removes). */
-#define RENDER_LAYERS 4
-enum { LAYER_DIM, LAYER_PANEL, LAYER_BAR, LAYER_MENU };
+#define RENDER_LAYERS 5
+enum { LAYER_DIM, LAYER_FILES, LAYER_PANEL, LAYER_BAR, LAYER_MENU };
 bool render_set_layer(renderer *r, int i, const u32 *px, int w, int h);
 void render_place_layer(renderer *r, int i, bool show, int x, int y);   /* client coords; y may be < 0 */
 void render_place_layer_sized(renderer *r, int i, bool show, int x, int y, int w, int h);   /* stretched */
