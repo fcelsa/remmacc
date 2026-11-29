@@ -100,6 +100,20 @@ static NSArray<NSRunningApplication *> *other_instances(void)
     return out;
 }
 
+/*
+ * The login agent's server really appeared (within 4 s). launchd can keep a job it can no longer
+ * spawn: after build.sh replaced the app, kickstart said yes while every spawn failed with EX_CONFIG
+ * (2026-11-29 22:46, 68 attempts), and the app, opened by hand, quit with nothing running.
+ */
+static bool agent_started(void)
+{
+    for (int i = 0; i < 40; i++) {
+        if (other_instances().count) return true;
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];   /* the list updates here */
+    }
+    return false;
+}
+
 static void *server_thread(void *arg)
 {
     (void)arg;
@@ -606,18 +620,27 @@ int app_main(bool agent)
             bool chosen = [[NSUserDefaults standardUserDefaults] boolForKey:PREF_LOGIN_CHOSEN];
             NSString *why = nil;
             if (agent_on()) {
-                if (launchctl_agent("kickstart") == 0) {
+                if (launchctl_agent("kickstart") == 0 && agent_started()) {
                     rlog("app opened: the login agent runs the server");
                     return 0;
                 }
-                rlog("app opened: the login agent did not start: running here");
+                /* a job launchd cannot spawn any more: register it again, from this app */
+                rlog("app opened: the login agent did not start: registering it again");
+                launchctl_agent("bootout");
+                [svc unregisterAndReturnError:nil];
+                for (int i = 0; i < 30 && agent_loaded(); i++) usleep(100000);
+                if (agent_turn_on(&why) && agent_started()) {
+                    rlog("app opened: login agent registered again, handing over to it");
+                    return 0;
+                }
+                rlog("app opened: the login agent still does not start (%s): running here", why ? why.UTF8String : "no server");
             } else if (!chosen || svc.status == SMAppServiceStatusEnabled) {
                 [[NSUserDefaults standardUserDefaults] setBool:YES forKey:PREF_LOGIN_CHOSEN];
-                if (agent_turn_on(&why)) {
+                if (agent_turn_on(&why) && agent_started()) {
                     rlog("app opened: login agent on, handing over to it");
                     return 0;
                 }
-                rlog("app opened: login agent not on (%s): running here", why.UTF8String);
+                rlog("app opened: login agent not on (%s): running here", why ? why.UTF8String : "it did not start");
             }
         }
 

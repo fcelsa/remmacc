@@ -69,7 +69,11 @@ The server stops being a bare binary started by a file in `~/Library/LaunchAgent
     - if the user turned it off, it runs until **Esci**.
   - A second instance quits.
   - The server thread waits up to 15 s for the port, in case the previous instance is still closing.
-- **Stopping.** SIGTERM is a clean exit (status 0), so launchd does not restart the agent. `build.sh` relies on this to update the app; launchd sends it when the agent is turned off.
+- **Stopping.** SIGTERM is a clean exit (status 0), so launchd does not restart the agent. launchd sends it when the agent is turned off.
+- **Updating (fix of 2026-11-29 22:46).** After a `build.sh` that stopped the agent with SIGTERM, replaced the app and kickstarted the agent, launchd kept the job but could no longer spawn it: `last exit code = 78: EX_CONFIG`, `job state = spawn failed`, a new attempt every 10 s, while SMAppService still said "enabled". The app opened by hand trusted `kickstart` and quit, so nothing ran. Now:
+  - `build.sh` takes the agent out of launchd (`bootout`) **before** replacing the app, then opens the app and waits (20 s at most) for "remmacc Server started" in the log;
+  - the app, opened by hand, waits up to 4 s for the agent's server to appear after `kickstart`; if it does not, it boots the job out, unregisters and registers the agent again, waits again, and otherwise runs the server itself. Opening the app always ends with a server running.
+  - By hand, on a Mac in that state: `launchctl bootout gui/$(id -u)/it.remmacc.server`, then open the app.
 - **The log.** The app opens `~/Library/Logs/remmaccd.log` itself, because launchd paths inside a bundle cannot name the home folder.
 - **The server's part** (`server.c`):
   - a status for the menu, updated by the session, the video, the input, the clipboard, the audio thread and the file transfers;

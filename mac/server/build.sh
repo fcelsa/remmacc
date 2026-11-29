@@ -112,7 +112,18 @@ if [ -f "$OLD_PLIST" ] || launchctl print "gui/$UIDN/$OLD_LABEL" >/dev/null 2>&1
     fi
 fi
 
-# 4. Stop the running app: SIGTERM is a clean exit for it, so launchd does not restart it meanwhile.
+# 4. Stop the running app. The login agent is taken out of launchd first: a job left loaded while its
+# app is replaced underneath could no longer be spawned (EX_CONFIG on every attempt, 2026-11-29 22:46),
+# while macOS still called it enabled. The app registers it again when opened in step 8.
+if launchctl print "gui/$UIDN/$LABEL" >/dev/null 2>&1; then
+    launchctl bootout "gui/$UIDN/$LABEL" 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        launchctl print "gui/$UIDN/$LABEL" >/dev/null 2>&1 || break
+        sleep 1
+    done
+    echo "login agent taken out of launchd (the app registers it again)"
+fi
+# An instance opened by hand: SIGTERM is a clean exit for it.
 if pgrep -x -u "$UIDN" remmaccd >/dev/null 2>&1; then
     pkill -TERM -x -u "$UIDN" remmaccd || true
     for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -154,14 +165,21 @@ exec "$DEST/Contents/MacOS/remmaccd" "\$@"
 EOF
 chmod +x remmaccd
 
-# 8. Start it: through the login agent when it is on, otherwise by opening the app (the first time it
-# turns the agent on by itself and hands over to it).
-if launchctl print "gui/$UIDN/$LABEL" >/dev/null 2>&1; then
-    launchctl kickstart "gui/$UIDN/$LABEL"
-    echo "started by its login agent"
+# 8. Start it by opening the app: it registers the login agent again when "Avvia al login" is on (and
+# the first time ever), checks that the server really started, and otherwise runs it itself.
+LOGF="$HOME/Library/Logs/remmaccd.log"
+SEEN=$( [ -f "$LOGF" ] && wc -l < "$LOGF" || echo 0 )
+open "$DEST"
+STARTED=
+for i in $(seq 1 20); do       # the app waits up to 4 s for the agent, twice when it registers it again
+    sleep 1
+    LINE=$( [ -f "$LOGF" ] && tail -n +"$((SEEN + 1))" "$LOGF" | grep "remmacc Server started (" | tail -1 )
+    if [ -n "$LINE" ]; then STARTED="$LINE"; break; fi
+done
+if [ -n "$STARTED" ]; then
+    echo "running: ${STARTED#* * }"
 else
-    open "$DEST"
-    echo "opened (the first time it turns on its login agent)"
+    echo "ERROR: the server did not start within 20 s: see $LOGF" >&2
 fi
 echo "The icon is in the menu bar. Log: ~/Library/Logs/remmaccd.log"
 if [ -n "$MIGRATED" ]; then
