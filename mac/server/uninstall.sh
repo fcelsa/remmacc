@@ -51,6 +51,16 @@ pkill -TERM -x -u "$UIDN" remmaccd 2>/dev/null || true
 if [ -f "$OLD_PLIST" ]; then
     rm -f "$OLD_PLIST" && echo "removed $OLD_PLIST"
 fi
+if [ "$PURGE" = 1 ]; then
+    # The app's permissions, service by service and before the app goes: tccutil finds the
+    # identifier through LaunchServices and answers "No such bundle identifier" (-10814) once the
+    # app is gone (seen 2026-11-29, "tccutil reset All" after the removal did nothing).
+    for s in ScreenCapture Accessibility PostEvent ListenEvent AudioCapture SystemPolicyDesktopFolder \
+             SystemPolicyDocumentsFolder SystemPolicyDownloadsFolder SystemPolicyRemovableVolumes \
+             SystemPolicyNetworkVolumes SystemPolicyAllFiles AppleEvents; do
+        tccutil reset "$s" remmaccd >/dev/null 2>&1 && echo "permission $s of remmaccd reset"
+    done
+fi
 if [ -d "$APP" ]; then
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$APP" >/dev/null 2>&1 || true
     rm -rf "$APP" && echo "removed $APP"
@@ -68,15 +78,14 @@ if [ "$PURGE" = 1 ]; then
         echo "WARNING: some items are still there (a refused prompt?). Delete them in Keychain Access:"
         echo "  search \"$LABEL\", select the items, Delete."
     fi
-    # 3. The app's permissions (bundle identifier remmaccd) and the log.
-    tccutil reset All remmaccd >/dev/null 2>&1 && echo "permissions of remmaccd reset" || true
+    # 3. The log (the permissions were reset above, while the app was still there).
     rm -f "$LOG" && echo "removed $LOG"
 fi
 
 echo
 echo "Left to do by hand, if you want a completely clean Mac:"
 echo "  - System Settings > Privacy & Security: any leftover \"remmaccd\" or \"server\" entry, '-'"
-echo "  - the folder: rm -rf ~/remmacc"
+echo "  - this repository folder, if you no longer need it"
 if [ "$PURGE" = 1 ]; then
     echo "  - in remmacc on Windows: menu ... > \"Dimentica il server remmacc\" (or simply pair again)"
 fi

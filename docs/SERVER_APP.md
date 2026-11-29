@@ -97,8 +97,14 @@ After the build of the fixes, macOS still tied the permissions to the old binary
    - remove any "remmaccd", "server" or "remmacc Server" entry from Screen & System Audio Recording and from Accessibility;
    - turn off any leftover in Login Items.
 4. Inventory again: everything should say none / not loaded.
-5. Replace the old folder: `rm -rf ~/remmacc && mv ~/remmacc-new ~/remmacc`.
-6. The icon, once: `cd ~/remmacc/mac/server && sh mkicon.sh`. AppIcon.icns goes into the repository: copy it to the PC (`scp <user>@<mac>:remmacc/mac/server/AppIcon.icns mac/server/`) and it is committed from there.
+5. The repository gets its own place on the Mac (user, 2026-11-29): a folder on a data volume, written `<repo>` here. The old folders go:
+   - `rm -rf ~/remmacc ~/remmacc-new`, then `git clone https://github.com/fcelsa/remmacc.git <repo>`;
+   - the volume must be APFS or Mac OS Extended (`diskutil info <volume> | grep Personality`). On exFAT, macOS keeps `._` files beside every file, and codesign refuses a bundle that holds them.
+6. The icon, once, made and committed on the Mac:
+   - `cd <repo>/mac/server && sh mkicon.sh`, and look at it with `qlmanage -p AppIcon.icns`;
+   - the author, in this repository only: `git config user.name fcelsa` and `git config user.email 4340190+fcelsa@users.noreply.github.com`;
+   - `git add AppIcon.icns && git commit -m "Server app icon, made by mkicon.sh" && git push`. The GitHub sign-in on the Mac is the user's (`gh auth login`, or a token typed in the Terminal, never in chat);
+   - the PC then pulls it.
 7. `sh build.sh`:
    - the `requirement:` line must be the same as before, and `selftest` must print `ok`;
    - the log should say "app opened: login agent on, handing over to it", then "remmacc Server started (login agent)".
