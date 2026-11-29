@@ -114,6 +114,27 @@ static bool agent_started(void)
     return false;
 }
 
+/*
+ * A job launchd cannot spawn (EX_CONFIG): it still holds the code requirement of the binary it was
+ * registered with ("needs LWCR update"). Registered again from this app, a few seconds apart: right
+ * after an update the system may still hand the old one over (23:27, while the same steps worked at
+ * 23:19, half an hour after the install). True once the agent's server is running.
+ */
+static bool agent_reregister(NSString **why)
+{
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        launchctl_agent("bootout");
+        [agent_service() unregisterAndReturnError:nil];
+        for (int i = 0; i < 30 && agent_loaded(); i++) usleep(100000);
+        if (agent_turn_on(why) && agent_started()) {
+            rlog("app opened: login agent registered again (attempt %d), handing over to it", attempt);
+            return true;
+        }
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.0]];
+    }
+    return false;
+}
+
 static void *server_thread(void *arg)
 {
     (void)arg;
@@ -624,21 +645,18 @@ int app_main(bool agent)
                     rlog("app opened: the login agent runs the server");
                     return 0;
                 }
-                /* a job launchd cannot spawn any more: register it again, from this app */
                 rlog("app opened: the login agent did not start: registering it again");
-                launchctl_agent("bootout");
-                [svc unregisterAndReturnError:nil];
-                for (int i = 0; i < 30 && agent_loaded(); i++) usleep(100000);
-                if (agent_turn_on(&why) && agent_started()) {
-                    rlog("app opened: login agent registered again, handing over to it");
-                    return 0;
-                }
+                if (agent_reregister(&why)) return 0;
                 rlog("app opened: the login agent still does not start (%s): running here", why ? why.UTF8String : "no server");
             } else if (!chosen || svc.status == SMAppServiceStatusEnabled) {
                 [[NSUserDefaults standardUserDefaults] setBool:YES forKey:PREF_LOGIN_CHOSEN];
                 if (agent_turn_on(&why) && agent_started()) {
                     rlog("app opened: login agent on, handing over to it");
                     return 0;
+                }
+                if (svc.status == SMAppServiceStatusEnabled) {      /* registered, but launchd cannot spawn it */
+                    rlog("app opened: the login agent did not start: registering it again");
+                    if (agent_reregister(&why)) return 0;
                 }
                 rlog("app opened: login agent not on (%s): running here", why ? why.UTF8String : "it did not start");
             }

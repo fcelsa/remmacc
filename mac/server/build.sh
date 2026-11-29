@@ -78,6 +78,11 @@ rm -rf "$STAGE"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources" "$BUNDLE/Contents/Library/LaunchAgents"
 cp obj/remmaccd "$BUNDLE/Contents/MacOS/remmaccd"
 cp Info.plist "$BUNDLE/Contents/Info.plist"
+# A new bundle version for every build. launchd keeps the login agent tied to the executable it was
+# registered with ("has LWCR", the SHA256 of the program: without a Team ID it pins the binary) and
+# under the bundle version it saw ("parent bundle version"). With the same version a rebuilt app was
+# not taken for an update: every spawn failed with EX_CONFIG ("needs LWCR update", 2026-11-29).
+plutil -replace CFBundleVersion -string "$(date +%Y%m%d%H%M%S)" "$BUNDLE/Contents/Info.plist"
 cp agent.plist "$BUNDLE/Contents/Library/LaunchAgents/$LABEL.plist"
 cp AppIcon.icns "$BUNDLE/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$BUNDLE/Contents/PkgInfo"
@@ -171,7 +176,7 @@ LOGF="$HOME/Library/Logs/remmaccd.log"
 SEEN=$( [ -f "$LOGF" ] && wc -l < "$LOGF" || echo 0 )
 open "$DEST"
 STARTED=
-for i in $(seq 1 20); do       # the app waits up to 4 s for the agent, twice when it registers it again
+for i in $(seq 1 45); do       # the app waits for the agent, and registers it again up to three times
     sleep 1
     LINE=$( [ -f "$LOGF" ] && tail -n +"$((SEEN + 1))" "$LOGF" | grep "remmacc Server started (" | tail -1 )
     if [ -n "$LINE" ]; then STARTED="$LINE"; break; fi
@@ -179,7 +184,7 @@ done
 if [ -n "$STARTED" ]; then
     echo "running: ${STARTED#* * }"
 else
-    echo "ERROR: the server did not start within 20 s: see $LOGF" >&2
+    echo "ERROR: the server did not start within 45 s: see $LOGF" >&2
 fi
 echo "The icon is in the menu bar. Log: ~/Library/Logs/remmaccd.log"
 if [ -n "$MIGRATED" ]; then

@@ -74,6 +74,10 @@ The server stops being a bare binary started by a file in `~/Library/LaunchAgent
   - `build.sh` takes the agent out of launchd (`bootout`) **before** replacing the app, then opens the app and waits (20 s at most) for "remmacc Server started" in the log;
   - the app, opened by hand, waits up to 4 s for the agent's server to appear after `kickstart`; if it does not, it boots the job out, unregisters and registers the agent again, waits again, and otherwise runs the server itself. Opening the app always ends with a server running.
   - By hand, on a Mac in that state: `launchctl bootout gui/$(id -u)/it.remmacc.server`, then open the app.
+- **The real cause (23:27, second rebuild).** Registering again right after the install failed too, while the same steps had worked at 23:19, half an hour after the install. `launchctl print` shows the job with `has LWCR | needs LWCR update` and `parent bundle version = 4`; launchd's importer saw a `SHA256` key. SMAppService ties the agent to a light-weight code requirement of the registered executable; without a Team ID (our local certificate) it pins the binary itself, and the system did not take the rebuilt app, with the same bundle version, for an update. So:
+  - `build.sh` gives every build its own `CFBundleVersion` (date and time; the About box shows it), so a rebuilt app is an update for the system;
+  - the app registers the agent again up to three times, 2 s apart, before running the server itself; `build.sh` waits up to 45 s for the start line.
+  - Not verifiable on Windows: to be confirmed by the next rebuild (the log must say "started (login agent)").
 - **The log.** The app opens `~/Library/Logs/remmaccd.log` itself, because launchd paths inside a bundle cannot name the home folder.
 - **The server's part** (`server.c`):
   - a status for the menu, updated by the session, the video, the input, the clipboard, the audio thread and the file transfers;
