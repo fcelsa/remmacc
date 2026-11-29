@@ -1,0 +1,6 @@
+# LF everywhere: the shell scripts and sources also run on the Mac
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.ico binary
+*.icns binary
+*.png binary

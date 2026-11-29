@@ -1,0 +1,35 @@
+/* Direct3D 11 presenter: one BGRA texture, partial uploads, scaled blit, flip-model swap chain. */
+#ifndef REMMACC_RENDER_H
+#define REMMACC_RENDER_H
+#include "common.h"
+
+typedef struct renderer renderer;
+
+renderer *render_create(HWND hwnd, char *err, size_t errlen);
+void render_destroy(renderer *r);
+bool render_resize_target(renderer *r, int w, int h);      /* window client size changed */
+bool render_set_source(renderer *r, int w, int h);         /* remote framebuffer size */
+void render_upload(renderer *r, const u32 *px, int stride_px, const rect_t *rects, int n);
+/* 0 = bicubic (sharp, when enlarging), 1 = bilinear, 2 = nearest */
+void render_set_filter(renderer *r, int filter);
+/* Draws the texture into dst (client coords, letterboxed by the caller) and presents. */
+bool render_present(renderer *r, const rect_t *dst);       /* false = device lost */
+/* UI layers drawn at 1:1 over the frame, lowest index first (premultiplied BGRA; px NULL removes). */
+#define RENDER_LAYERS 4
+enum { LAYER_DIM, LAYER_PANEL, LAYER_BAR, LAYER_MENU };
+bool render_set_layer(renderer *r, int i, const u32 *px, int w, int h);
+void render_place_layer(renderer *r, int i, bool show, int x, int y);   /* client coords; y may be < 0 */
+void render_place_layer_sized(renderer *r, int i, bool show, int x, int y, int w, int h);   /* stretched */
+void render_set_clear(renderer *r, u32 rgb);                         /* background outside the frame */
+
+/*
+ * Video source (the remmacc server's stream, step 1b): an NV12 texture from vdec, whose top-left
+ * w x h is the picture (tex_w x tex_h with the decoder's padding). It replaces the RGB texture in
+ * render_present until it is set to NULL. The device is shared with the decoder.
+ */
+typedef struct ID3D11Device ID3D11Device;
+typedef struct ID3D11Texture2D ID3D11Texture2D;
+ID3D11Device *render_device(renderer *r);
+bool render_set_video(renderer *r, ID3D11Texture2D *tex, int w, int h, int tex_w, int tex_h, bool full_range);
+
+#endif

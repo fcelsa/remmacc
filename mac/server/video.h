@@ -1,0 +1,20 @@
+/* remmaccd video: ScreenCaptureKit -> VideoToolbox -> rmcp VIDEO_DATA, plus the cursor (see video.m). */
+#ifndef REMMACCD_VIDEO_H
+#define REMMACCD_VIDEO_H
+#include <stdbool.h>
+#include <stdint.h>
+#include "rmcp.h"
+
+typedef struct video video;
+/* Sends one rmcp message to the client; thread-safe (called from the encoder's thread). */
+typedef bool (*video_send_fn)(void *ctx, const uint8_t *msg, size_t n);
+
+/* Starts capturing and encoding; frames go out through send. NULL + err on failure. */
+video *video_start(const rmcp_start *req, video_send_fn send, void *ctx, uint8_t *bye_reason, char *err, size_t errlen);
+void video_ack(video *v, uint32_t frame, uint32_t decode_us);
+void video_keyframe(video *v);
+void video_stop(video *v);
+/* A new client session: the rate estimates of the previous one do not apply. */
+void video_session_begin(void);
+
+#endif

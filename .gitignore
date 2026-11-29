@@ -1,0 +1,13 @@
+# build outputs (Windows)
+build/
+*.exe
+*.res
+# logs and screenshots from live tests: they hold machine names and addresses
+*.log
+*.log.old
+*.bmp
+# build outputs (Mac): objects, the staged app, the Terminal script written by build.sh
+mac/server/obj/
+mac/server/remmaccd
+mac/server/remmaccd.pre3
+.DS_Store

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Contents/Info.plist of "remmacc Server.app" (build.sh). CFBundleIdentifier must stay "remmaccd":
+     it is the signing identifier that the keychain items and the macOS permissions recognise.
+     LSUIElement: no Dock icon and no menu of its own, only the icon in the menu bar. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>remmaccd</string>
+    <key>CFBundleName</key>
+    <string>remmacc Server</string>
+    <key>CFBundleDisplayName</key>
+    <string>remmacc Server</string>
+    <key>CFBundleExecutable</key>
+    <string>remmaccd</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.4</string>
+    <key>CFBundleVersion</key>
+    <string>4</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>remmacc Server plays the Mac's sound on the PC you are connected from.</string>
+</dict>
+</plist>
