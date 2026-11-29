@@ -78,10 +78,13 @@ enum rmcp_type {
     RMCP_F_WRITE = 42,       /* C->S: id, u32 handle, u64 offset, bytes -> F_STATUS */
     RMCP_F_CLOSE = 43,       /* C->S: id, u32 handle, u8 commit -> F_STATUS (a written file gets its name only on commit) */
     RMCP_F_LIST_ALL = 44,    /* C->S: as F_LIST, with hidden names too (folder copies; the Mac's own clutter stays out) */
+    RMCP_F_TRASH = 45,       /* C->S: id, path -> F_STATUS: moved to the Trash, never deleted for good
+                                (RMCP_LEVEL_TRASH; the client asks the user first) */
 };
 
 /* ServerInfo.version: what the server understands besides the step-1 messages. */
 #define RMCP_LEVEL_STEP3 2
+#define RMCP_LEVEL_TRASH 3   /* step 4b (2026-11-29): F_TRASH */
 
 /* ---- clipboard (step 3) ---- */
 enum rmcp_clip_kind { RMCP_CLIP_TEXT = 1, RMCP_CLIP_RTF = 2, RMCP_CLIP_HTML = 3, RMCP_CLIP_PNG = 4 };
@@ -132,6 +135,7 @@ enum rmcp_fstatus {
     RMCP_F_DENIED = 4,       /* the system refused (permissions, macOS privacy) */
     RMCP_F_IO = 5, RMCP_F_INVALID = 6, RMCP_F_NOT_DIR = 7, RMCP_F_IS_DIR = 8, RMCP_F_NO_SPACE = 9,
     RMCP_F_BUSY = 10,        /* too many open files in this connection */
+    RMCP_F_NO_TRASH = 11,    /* F_TRASH: the volume has no Trash (a network share...): nothing was deleted */
 };
 enum rmcp_fmode { RMCP_F_READ_MODE = 0, RMCP_F_WRITE_NEW = 1, RMCP_F_WRITE_REPLACE = 2 };
 enum rmcp_ftype { RMCP_F_FILE = 0, RMCP_F_DIR = 1 };

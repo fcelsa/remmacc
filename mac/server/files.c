@@ -7,8 +7,9 @@
  *   - every path is checked twice: its syntax (rmcp_path_ok: absolute, no "." or ".." component)
  *     and, once resolved by realpath with symbolic links followed, that it is still inside a root.
  *     A link that leads outside is not listed and cannot be opened;
- *   - nothing is ever deleted or renamed on request (user, 2026-11-28): the only writes are new
- *     folders and new files. A file is written under a hidden temporary name in its folder and
+ *   - nothing is ever renamed or deleted for good on request (user, 2026-11-28); since step 4b
+ *     (2026-11-29) an item can be moved to the Trash (F_TRASH), after the user confirmed it on the
+ *     PC. Otherwise the only writes are new folders and new files. A file is written under a hidden temporary name in its folder and
  *     gets its own name only when complete (F_CLOSE with commit); it replaces an existing file only
  *     when the client said so (RMCP_F_WRITE_REPLACE, after asking the user), never through a link;
  *   - hidden names (starting with '.') are not listed for browsing; a folder copy (F_LIST_ALL) gets
@@ -227,6 +228,29 @@ static void fs_unlink(const char *vp)
 #endif
 }
 
+/* To the Trash (never deleted for good): NSFileManager on the Mac (trash.m), a folder beside the
+   sandbox in the tests. Sets errno: ENOTSUP when the volume has no Trash. */
+static bool fs_trash(const char *vp, bool dir)
+{
+#ifdef FILES_SANDBOX
+    char to[2300];
+    const char *leaf = strrchr(vp, '/');
+    REALBUF;
+    (void)dir;
+    snprintf(to, sizeof to, "%s.trash", g_box);
+    _mkdir(to);
+    for (int k = 1; k < 1000; k++) {
+        snprintf(to, sizeof to, "%s.trash/%s-%d", g_box, leaf ? leaf + 1 : vp, k);
+        if (GetFileAttributesA(to) == INVALID_FILE_ATTRIBUTES) break;
+    }
+    if (MoveFileExA(REAL(vp), to, 0)) return true;
+    errno = GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+    return false;
+#else
+    return files_trash_item(vp, dir);
+#endif
+}
+
 static uint32_t fs_random(void)
 {
 #ifdef FILES_SANDBOX
@@ -328,7 +352,7 @@ typedef struct fsess {
     uint32_t gen;
     uint8_t out[OUT_CAP];
     char p1[RMCP_MAX_PATH + 1], p2[RMCP_MAX_PATH + 1], p3[RMCP_MAX_PATH + 1];
-    long files_in, files_out, refused;
+    long files_in, files_out, refused, trashed;
     uint64_t bytes_in, bytes_out;
 } fsess;
 
@@ -462,6 +486,23 @@ static bool do_mkdir(fsess *s, uint32_t id, const char *vp)
         if (fs_stat(s->p1, &fi, false)) st = RMCP_F_EXISTS;
         else if (!fs_mkdir(s->p1)) st = err_status(errno);
     }
+    return reply(s, rmcp_put_fstatus(s->out, sizeof s->out, id, st));
+}
+
+/*
+ * Step 4b: to the Trash, after the user confirmed it on the PC. Like a new name, the path is the
+ * resolved folder plus the last name, never followed: a link goes to the Trash itself, not what it
+ * points to. A root (the home folder, a volume) is never moved.
+ */
+static bool do_trash(fsess *s, uint32_t id, const char *vp)
+{
+    fx_info fi;
+    uint8_t st = resolve_new(s, vp, s->p1);
+    for (int i = 0; st == RMCP_F_OK && i < s->nroots; i++)
+        if (!strcmp(vp, s->roots[i].path) || !strcmp(s->p1, s->roots[i].path)) st = RMCP_F_DENIED;
+    if (st == RMCP_F_OK && !fs_stat(s->p1, &fi, false)) st = err_status(errno);
+    if (st == RMCP_F_OK && !fs_trash(s->p1, fi.dir && !fi.link)) st = errno == ENOTSUP ? RMCP_F_NO_TRASH : err_status(errno);
+    if (st == RMCP_F_OK) s->trashed++;
     return reply(s, rmcp_put_fstatus(s->out, sizeof s->out, id, st));
 }
 
@@ -620,6 +661,9 @@ void files_session(void *ctx, files_send_fn send, files_recv_fn recv, files_log_
         case RMCP_F_MKDIR:
             ok = rmcp_get_fpath(m, n, RMCP_F_MKDIR, &id, path) && do_mkdir(s, id, path);
             break;
+        case RMCP_F_TRASH:
+            ok = rmcp_get_fpath(m, n, RMCP_F_TRASH, &id, path) && do_trash(s, id, path);
+            break;
         case RMCP_F_OPEN:
             ok = rmcp_get_fopen(m, n, &id, &o, path) && do_open(s, id, &o, path);
             break;
@@ -642,8 +686,8 @@ void files_session(void *ctx, files_send_fn send, files_recv_fn recv, files_log_
         if (!ok) break;
     }
     for (int i = 0; i < MAX_HANDLES; i++) handle_drop(s, &s->h[i], true);    /* unfinished files are not kept */
-    log("%s: file transfer ended: %ld file(s) received (%.1f MB), %ld sent (%.1f MB)%s", peer, s->files_in,
-        (double)s->bytes_in / 1048576.0, s->files_out, (double)s->bytes_out / 1048576.0,
+    log("%s: file transfer ended: %ld file(s) received (%.1f MB), %ld sent (%.1f MB), %ld moved to the Trash%s", peer,
+        s->files_in, (double)s->bytes_in / 1048576.0, s->files_out, (double)s->bytes_out / 1048576.0, s->trashed,
         s->refused ? ", some paths outside the user's space refused" : "");
     free(path);
     free(m);

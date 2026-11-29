@@ -469,13 +469,9 @@ void render_place_layer(renderer *r, int i, bool show, int x, int y)
     r->layer[i].dw = r->layer[i].dh = 0;
 }
 
-bool render_present(renderer *r, const rect_t *dst)
+/* The picture (the server's video, else the Screen Sharing texture) into dst of the bound target. */
+static void draw_source(renderer *r, const rect_t *dst)
 {
-    HRESULT hr;
-    bool blending = false;
-    if (!r->rtv) return true;
-    ID3D11DeviceContext_OMSetRenderTargets(r->ctx, 1, &r->rtv, NULL);
-    ID3D11DeviceContext_ClearRenderTargetView(r->ctx, r->rtv, r->clear);
     ID3D11DeviceContext_IASetPrimitiveTopology(r->ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_IASetInputLayout(r->ctx, NULL);
     ID3D11DeviceContext_VSSetShader(r->ctx, r->vs, NULL, 0);
@@ -510,6 +506,16 @@ bool render_present(renderer *r, const rect_t *dst)
         ID3D11DeviceContext_PSSetSamplers(r->ctx, 0, 1, &s);
         ID3D11DeviceContext_Draw(r->ctx, 3, 0);
     }
+}
+
+bool render_present(renderer *r, const rect_t *dst)
+{
+    HRESULT hr;
+    bool blending = false;
+    if (!r->rtv) return true;
+    ID3D11DeviceContext_OMSetRenderTargets(r->ctx, 1, &r->rtv, NULL);
+    ID3D11DeviceContext_ClearRenderTargetView(r->ctx, r->rtv, r->clear);
+    draw_source(r, dst);
     for (int i = 0; i < RENDER_LAYERS; i++) {
         const struct layer *L = &r->layer[i];
         D3D11_VIEWPORT vp;
@@ -530,6 +536,58 @@ bool render_present(renderer *r, const rect_t *dst)
     if (blending) ID3D11DeviceContext_OMSetBlendState(r->ctx, NULL, NULL, 0xFFFFFFFFu);
     hr = IDXGISwapChain1_Present(r->sc, 1, 0);
     return !(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET);
+}
+
+u32 *render_snapshot(renderer *r, int *w, int *h)
+{
+    static const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    bool video = r->video && r->vtex && r->vw > 0 && r->vh > 0;
+    int sw = video ? r->vw : r->srv ? r->tw : 0, sh = video ? r->vh : r->srv ? r->th : 0;
+    ID3D11Texture2D *rt = NULL, *st = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    rect_t dst = { 0, 0, sw, sh };
+    u32 *px = NULL;
+    if (sw <= 0 || sh <= 0 || sw > 16384 || sh > 16384) return NULL;
+    memset(&td, 0, sizeof td);
+    td.Width = (UINT)sw;
+    td.Height = (UINT)sh;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(ID3D11Device_CreateTexture2D(r->dev, &td, NULL, &rt)) ||
+        FAILED(ID3D11Device_CreateRenderTargetView(r->dev, (ID3D11Resource *)rt, NULL, &rtv)))
+        goto done;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(ID3D11Device_CreateTexture2D(r->dev, &td, NULL, &st))) goto done;
+    /* At 1:1 both paths sample by point: the pixels as they are, never filtered. */
+    ID3D11DeviceContext_OMSetRenderTargets(r->ctx, 1, &rtv, NULL);
+    ID3D11DeviceContext_ClearRenderTargetView(r->ctx, rtv, black);
+    draw_source(r, &dst);
+    ID3D11DeviceContext_OMSetRenderTargets(r->ctx, 0, NULL, NULL);
+    ID3D11DeviceContext_CopyResource(r->ctx, (ID3D11Resource *)st, (ID3D11Resource *)rt);
+    if (FAILED(ID3D11DeviceContext_Map(r->ctx, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) goto done;
+    if ((px = malloc((size_t)sw * sh * 4)) != NULL) {
+        for (int y = 0; y < sh; y++) {
+            const u32 *src = (const u32 *)((const u8 *)m.pData + (size_t)y * m.RowPitch);
+            u32 *d = px + (size_t)y * sw;
+            for (int x = 0; x < sw; x++) d[x] = src[x] | 0xFF000000u;
+        }
+        *w = sw;
+        *h = sh;
+    }
+    ID3D11DeviceContext_Unmap(r->ctx, (ID3D11Resource *)st, 0);
+done:
+    SAFE_RELEASE(st, ID3D11Texture2D);
+    SAFE_RELEASE(rtv, ID3D11RenderTargetView);
+    SAFE_RELEASE(rt, ID3D11Texture2D);
+    return px;
 }
 
 /* Like render_place_layer, but the image is stretched to w x h (a 1x1 layer becomes a tint). */

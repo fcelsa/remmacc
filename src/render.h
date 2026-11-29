@@ -32,4 +32,11 @@ typedef struct ID3D11Texture2D ID3D11Texture2D;
 ID3D11Device *render_device(renderer *r);
 bool render_set_video(renderer *r, ID3D11Texture2D *tex, int w, int h, int tex_w, int tex_h, bool full_range);
 
+/*
+ * Step 4: the picture as it is shown (the server's video, else the Screen Sharing texture) at its
+ * own size, without the UI layers, read back from the GPU as BGRA with alpha 255. The caller frees
+ * it. NULL when there is no picture.
+ */
+u32 *render_snapshot(renderer *r, int *w, int *h);
+
 #endif

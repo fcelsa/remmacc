@@ -213,3 +213,14 @@ int cv_char_at(canvas *c, int font, const wchar_t *s, int n, int x)
     }
     return n;
 }
+
+void cv_blit(canvas *c, int x, int y, const u32 *px, int w, int h)
+{
+    int x0 = MAX(0, x), x1 = MIN(c->w, x + w), y0 = MAX(0, y), y1 = MIN(c->h, y + h);
+    if (!c->px || !px || x0 >= x1) return;
+    for (int yy = y0; yy < y1; yy++) {
+        const u32 *s = px + (size_t)(yy - y) * w + (x0 - x);
+        u32 *d = c->px + (size_t)yy * c->w + x0;
+        for (int xx = x0; xx < x1; xx++) *d++ = *s++ | 0xFF000000u;
+    }
+}

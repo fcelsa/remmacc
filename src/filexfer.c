@@ -3,6 +3,7 @@
 #include "fxeng.h"
 #include "canvas.h"
 #include "srv_link.h"
+#include "img.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <stdio.h>
@@ -16,6 +17,7 @@
 #define HEAD_BYTES (64u << 10)
 #define MAX_LROOTS 8
 #define MAX_LINE_DRAW 400                      /* characters of a preview line drawn at most */
+#define IMG_FILE_MAX (64u << 20)               /* an image previewed is read whole: at most this */
 
 /* ---------- colours: a dark terminal ---------- */
 #define C_CARD     0xF60D0F13u
@@ -37,15 +39,19 @@
 #define C_SHADE    0x99000000u
 #define C_DLG      0xFF181B21u
 
-typedef enum { C_ROOTS, C_LIST, C_MKDIR, C_HEAD, C_COPY } ckind;
+typedef enum { C_ROOTS, C_LIST, C_MKDIR, C_HEAD, C_COPY, C_TRASH, C_LTRASH } ckind;
 
 typedef struct cmd {
     ckind kind;
-    char path[RMCP_MAX_PATH + 1];
+    char path[RMCP_MAX_PATH + 1];   /* TRASH: the Mac folder of the items */
     wchar_t select[FX_NAME];        /* LIST: the name to put the cursor on once listed */
     fx_item item;                   /* HEAD: the entry previewed */
     fx_job job;                     /* COPY */
-    fx_item *items;                 /* COPY: owned copy of the selection */
+    fx_item *items;                 /* COPY, TRASH: owned copy of the selection */
+    int nitems;                     /* TRASH */
+    wchar_t **lpaths;               /* LTRASH: full paths on this PC */
+    int nlpaths;
+    int n_ok, n_fail;               /* TRASH, LTRASH */
     /* results */
     int st;                         /* RMCP_F_* or -1 (connection) */
     wchar_t err[200];
@@ -67,13 +73,15 @@ typedef struct pane {
     wchar_t lcwd[FX_LPATH];
     char rcwd[RMCP_MAX_PATH + 1];
     bool rknown;                    /* rcwd has been listed */
+    bool caps;                      /* this PC: the Catture root (lcwd empty; item.src says the folder) */
 } pane;
 
-typedef struct lroot { wchar_t label[32]; wchar_t path[FX_LPATH]; } lroot;
+/* caps: "Catture", the screenshots and recordings folders listed together, newest first (step 4b). */
+typedef struct lroot { wchar_t label[32]; wchar_t path[FX_LPATH]; bool caps; } lroot;
 
-enum { M_NONE, M_ROOTS, M_ASK, M_NAME, M_PREVIEW };
+enum { M_NONE, M_ROOTS, M_ASK, M_NAME, M_PREVIEW, M_DELETE };
 enum { A_NONE, A_PREVIEW, A_COPY, A_MKDIR, A_MARK, A_TAB, A_REFRESH, A_CLOSE, A_STOP, A_CHIP0, A_CHIP1,
-       A_DLG0, A_DLG1, A_DLG2, A_DLG3, A_CHECK };
+       A_DLG0, A_DLG1, A_DLG2, A_DLG3, A_CHECK, A_DELETE };
 
 typedef struct preview {
     wchar_t name[FX_NAME], where[FX_LPATH], kind[64], size[96], when[64];
@@ -81,6 +89,10 @@ typedef struct preview {
     wchar_t *text;                  /* lines, each NUL-terminated */
     wchar_t **line;
     int nlines, top, left;
+    u32 *img;                       /* an image of this PC, decoded (BGRA) */
+    int iw, ih;
+    u32 *simg;                      /* the same scaled to the last size drawn */
+    int sw, sh;
 } preview;
 
 typedef struct lay {
@@ -118,6 +130,15 @@ static struct {
     bool ask_all;
     wchar_t ask_name[FX_LPATH];
     preview pv;
+    int level;                      /* the server's ServerInfo.version (RMCP_LEVEL_TRASH: F8 on the Mac) */
+    wchar_t capdir[2][FX_LPATH];    /* Pictures\remmacc, Videos\remmacc */
+    /* F8: what the question is about */
+    fx_item *del_items;
+    int del_n, del_pane, del_btn;
+    /* a copy from Catture of both folders: the second half, started when the first ends */
+    fx_item *next_items;
+    int next_n;
+    wchar_t next_dir[FX_LPATH];
     /* worker */
     HANDLE thread, ev, ask_ev;
     CRITICAL_SECTION cs;            /* pending, conn, progress, the question */
@@ -135,6 +156,7 @@ static struct {
 
 static int S(int v) { return cv_s(&F.cv, v); }
 static void redraw(void) { F.dirty = true; }
+static void cmd_free(cmd *c);
 
 /* ---------- formatting ---------- */
 
@@ -251,8 +273,31 @@ static int run(cmd *c, fxe *e)
         r = fxe_copy(e, &c->job);
         return c->st = r < 0 ? -1 : r;
     }
+    case C_TRASH:                   /* one request per item; the first failure is what the panel tells */
+        c->st = RMCP_F_OK;
+        for (int i = 0; i < c->nitems && !F.quit; i++) {
+            char p[RMCP_MAX_PATH + 1];
+            int st = fx_rpath_join(p, sizeof p, c->path, c->items[i].name) ? fxe_trash(e, p) : RMCP_F_INVALID;
+            if (st < 0) return c->st = -1;
+            if (st == RMCP_F_OK) c->n_ok++;
+            else { c->n_fail++; if (c->st == RMCP_F_OK) c->st = st; }
+        }
+        return c->st;
+    case C_LTRASH: break;           /* ltrash_thread */
     }
     return -1;
+}
+
+/* The Recycle Bin of this PC, on a thread of its own: SHFileOperation wants a single-threaded
+   apartment, and needs no server. If the panel is gone meanwhile, fx_wndmsg frees the result. */
+static DWORD WINAPI ltrash_thread(void *arg)
+{
+    cmd *c = arg;
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    c->st = fx_local_trash((const wchar_t *const *)c->lpaths, c->nlpaths);
+    if (SUCCEEDED(co)) CoUninitialize();
+    if (!PostMessageW(F.notify, FX_MSG_DONE, 0, (LPARAM)c)) cmd_free(c);
+    return 0;
 }
 
 static DWORD WINAPI worker(void *arg)
@@ -308,6 +353,8 @@ static void cmd_free(cmd *c)
     fx_list_free(&c->list);
     free(c->items);
     free(c->head);
+    for (int i = 0; i < c->nlpaths; i++) free(c->lpaths[i]);
+    free(c->lpaths);
     free(c);
 }
 
@@ -344,13 +391,20 @@ static void ensure_visible(pane *p)
     p->top = MAX(0, MIN(p->top, MAX(0, n - rows)));
 }
 
+static int cmp_newest(const void *a, const void *b)
+{
+    const fx_item *x = a, *y = b;
+    return x->mtime != y->mtime ? (x->mtime < y->mtime ? 1 : -1) : _wcsicmp(y->name, x->name);
+}
+
 /* A new listing for the pane; the cursor goes to `select` when given. */
 static void set_items(pane *p, fx_list *l, const wchar_t *select)
 {
     fx_list_free(&p->items);
     p->items = *l;
     memset(l, 0, sizeof *l);
-    fx_list_sort(&p->items);
+    if (p->caps) { if (p->items.n > 1) qsort(p->items.v, (size_t)p->items.n, sizeof *p->items.v, cmp_newest); }
+    else fx_list_sort(&p->items);
     free(p->mark);
     p->mark = p->items.n ? calloc((size_t)p->items.n, sizeof *p->mark) : NULL;
     p->nmark = 0;
@@ -369,6 +423,7 @@ static int local_root_of(const wchar_t *d)
     size_t bl = 0;
     for (int i = 0; i < F.nlroots; i++) {
         size_t l = wcslen(F.lroots[i].path);
+        if (F.lroots[i].caps || !l) continue;
         if (_wcsnicmp(d, F.lroots[i].path, l) || (d[l] && d[l] != L'\\')) continue;
         if (l > bl) { best = i; bl = l; }
     }
@@ -396,9 +451,54 @@ static bool local_go(const wchar_t *dir, const wchar_t *select)
     wcsncpy(p->lcwd, dir, FX_LPATH - 1);
     p->lcwd[FX_LPATH - 1] = 0;
     p->root = root;
+    p->caps = false;
     p->has_parent = _wcsicmp(p->lcwd, F.lroots[root].path) != 0;
     set_items(p, &l, select);
     return true;
+}
+
+static int caps_root(void)
+{
+    for (int i = 0; i < F.nlroots; i++) if (F.lroots[i].caps) return i;
+    return -1;
+}
+
+/* Catture: the files of both captures folders, newest first (a folder not made yet is empty). */
+static void caps_go(const wchar_t *select)
+{
+    pane *p = &F.p[0];
+    fx_list all = { 0 };
+    int root = caps_root();
+    if (root < 0) return;
+    for (int k = 0; k < 2; k++) {
+        fx_list l = { 0 };
+        if (!F.capdir[k][0] || fx_local_list(F.capdir[k], &l)) { fx_list_free(&l); continue; }
+        for (int i = 0; i < l.n; i++) {
+            fx_item *nv;
+            if (l.v[i].dir) continue;
+            if (all.n == all.cap) {
+                int nc = all.cap ? all.cap * 2 : 64;
+                if (!(nv = realloc(all.v, (size_t)nc * sizeof *nv))) break;
+                all.v = nv;
+                all.cap = nc;
+            }
+            all.v[all.n] = l.v[i];
+            all.v[all.n++].src = (uint8_t)(k + 1);
+        }
+        fx_list_free(&l);
+    }
+    p->lcwd[0] = 0;
+    p->root = root;
+    p->caps = true;
+    p->has_parent = false;
+    set_items(p, &all, select);
+}
+
+/* The full path of an item of this PC's pane. */
+static void item_lpath(const pane *p, const fx_item *it, wchar_t *out, size_t cap)
+{
+    if (p->caps && it->src >= 1 && it->src <= 2) fx_path_join(out, cap, F.capdir[it->src - 1], it->name);
+    else fx_path_join(out, cap, p->lcwd, it->name);
 }
 
 static int remote_root_of(const char *path)
@@ -469,6 +569,18 @@ static void activate(pane *p)
     fx_item *it;
     if (p->has_parent && p->cur == 0) { go_up(p); return; }
     if (!(it = item_at(p, p->cur))) return;
+    if (!it->dir && p->caps) {          /* a capture opens in its Windows app (images and videos only) */
+        static const wchar_t *const exts[] = { L".png", L".jpg", L".jpeg", L".mp4" };
+        const wchar_t *ext = wcsrchr(it->name, L'.');
+        wchar_t path[FX_LPATH];
+        bool media = false;
+        for (size_t i = 0; ext && i < ARRAY_LEN(exts); i++) if (!_wcsicmp(ext, exts[i])) media = true;
+        if (!media) { preview_cursor(); return; }
+        item_lpath(p, it, path, ARRAY_LEN(path));
+        if ((INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL) <= 32)
+            set_status(true, L"«%ls»: nessuna applicazione per aprirlo", it->name);
+        return;
+    }
     if (!it->dir) { preview_cursor(); return; }
     if (!p->remote) {
         wchar_t d[FX_LPATH];
@@ -486,7 +598,8 @@ static void refresh(pane *p)
     fx_item *it = item_at(p, p->cur);
     wchar_t sel[FX_NAME] = L"";
     if (it) wcscpy(sel, it->name);
-    if (!p->remote) local_go(p->lcwd, sel);
+    if (!p->remote && p->caps) caps_go(sel);
+    else if (!p->remote) local_go(p->lcwd, sel);
     else if (!F.nrroots && !F.busy) {                    /* never reached the server: try again */
         cmd *c = calloc(1, sizeof *c);
         if (c) { c->kind = C_ROOTS; if (post_cmd(c)) set_status(false, L"Connessione al server remmacc…"); }
@@ -495,7 +608,8 @@ static void refresh(pane *p)
 
 static void go_root(int pi, int r)
 {
-    if (pi == 0 && r >= 0 && r < F.nlroots) local_go(F.lroots[r].path, NULL);
+    if (pi == 0 && r >= 0 && r < F.nlroots && F.lroots[r].caps) caps_go(NULL);
+    else if (pi == 0 && r >= 0 && r < F.nlroots) local_go(F.lroots[r].path, NULL);
     else if (pi == 1 && r >= 0 && r < F.nrroots && remote_ok()) remote_go(F.rroots[r].path, NULL);
 }
 
@@ -522,7 +636,69 @@ static void preview_free(void)
 {
     free(F.pv.text);
     free(F.pv.line);
+    free(F.pv.img);
+    free(F.pv.simg);
     memset(&F.pv, 0, sizeof F.pv);
+}
+
+static bool is_image(const wchar_t *name)
+{
+    static const wchar_t *const exts[] = { L".png", L".jpg", L".jpeg", L".bmp", L".gif", L".tif", L".tiff", L".webp" };
+    const wchar_t *ext = wcsrchr(name, L'.');
+    for (size_t i = 0; ext && i < ARRAY_LEN(exts); i++) if (!_wcsicmp(ext, exts[i])) return true;
+    return false;
+}
+
+/* An image file of this PC, decoded for the preview (bounded: file size, then pixels in img_decode). */
+static void preview_image(const wchar_t *path, uint64_t size)
+{
+    HANDLE f;
+    uint8_t *buf;
+    DWORD got = 0;
+    if (size == 0 || size > IMG_FILE_MAX) return;
+    f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    if ((buf = malloc((size_t)size)) && ReadFile(f, buf, (DWORD)size, &got, NULL) && got > 0)
+        if (!img_decode(buf, got, &F.pv.img, &F.pv.iw, &F.pv.ih)) F.pv.img = NULL;
+    free(buf);
+    CloseHandle(f);
+}
+
+/* The image scaled to fit w x h (area average when reducing), kept until the size changes. */
+static void preview_scale(int w, int h)
+{
+    preview *v = &F.pv;
+    double k;
+    int sw, sh;
+    if (!v->img || w <= 0 || h <= 0) return;
+    k = MIN(1.0, MIN((double)w / v->iw, (double)h / v->ih));
+    sw = MAX(1, (int)(v->iw * k));
+    sh = MAX(1, (int)(v->ih * k));
+    if (v->simg && v->sw == sw && v->sh == sh) return;
+    free(v->simg);
+    if (!(v->simg = malloc((size_t)sw * sh * 4))) return;
+    v->sw = sw;
+    v->sh = sh;
+    for (int y = 0; y < sh; y++) {
+        int y0 = (int)((int64_t)y * v->ih / sh), y1 = MAX(y0 + 1, (int)((int64_t)(y + 1) * v->ih / sh));
+        for (int x = 0; x < sw; x++) {
+            int x0 = (int)((int64_t)x * v->iw / sw), x1 = MAX(x0 + 1, (int)((int64_t)(x + 1) * v->iw / sw));
+            uint32_t r = 0, g = 0, b = 0, n = 0;
+            /* at most 16 x 16 samples per pixel: a 5K picture in a small preview stays quick */
+            int sx = MAX(1, (x1 - x0) / 16), sy = MAX(1, (y1 - y0) / 16);
+            for (int yy = y0; yy < y1; yy += sy)
+                for (int xx = x0; xx < x1; xx += sx) {
+                    u32 c = v->img[(size_t)yy * v->iw + xx];
+                    uint32_t al = c >> 24;
+                    /* straight alpha over the preview's dark background (0x0B0D10) */
+                    b += ((c & 255) * al + 0x10 * (255 - al)) / 255;
+                    g += (((c >> 8) & 255) * al + 0x0D * (255 - al)) / 255;
+                    r += (((c >> 16) & 255) * al + 0x0B * (255 - al)) / 255;
+                    n++;
+                }
+            v->simg[(size_t)y * sw + x] = 0xFF000000u | (r / n) << 16 | (g / n) << 8 | (b / n);
+        }
+    }
 }
 
 /* The text of a file's first bytes as lines (tabs expanded), or false if it does not look like text. */
@@ -627,8 +803,9 @@ static void preview_cursor(void)
         wchar_t path[FX_LPATH];
         uint8_t *buf = NULL;
         DWORD got = 0;
-        fx_path_join(path, ARRAY_LEN(path), p->lcwd, it->name);
-        if (!it->dir) {
+        bool img = !it->dir && is_image(it->name);
+        item_lpath(p, it, path, ARRAY_LEN(path));
+        if (!it->dir && !img) {
             HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
             if (f != INVALID_HANDLE_VALUE) {
                 if ((buf = malloc(HEAD_BYTES)) && !ReadFile(f, buf, HEAD_BYTES, &got, NULL)) got = 0;
@@ -636,6 +813,15 @@ static void preview_cursor(void)
             }
         }
         preview_open(it, path, buf, got, it->size > got);
+        if (img) {
+            preview_image(path, it->size);
+            if (F.pv.img) {
+                wchar_t sz[96 + 32];
+                _snwprintf(sz, ARRAY_LEN(sz) - 1, L"%ls  ·  %d × %d pixel", F.pv.size, F.pv.iw, F.pv.ih);
+                sz[ARRAY_LEN(sz) - 1] = 0;
+                wcsncpy(F.pv.size, sz, ARRAY_LEN(F.pv.size) - 1);
+            }
+        }
         free(buf);
         return;
     }
@@ -699,18 +885,112 @@ static void copy_selected(void)
     fx_item *items;
     int n;
     if (!can_copy()) { MessageBeep(MB_OK); return; }
-    n = selection(p, &items);
-    if (n > 0) {
-        start_copy(F.active == 0 ? FX_UPLOAD : FX_DOWNLOAD, items, n, F.p[0].lcwd);
-        if (F.copying) { memset(p->mark, 0, (size_t)p->items.n * sizeof *p->mark); p->nmark = 0; }
+    if (F.active == 1 && F.p[0].caps) {
+        set_status(true, L"In Catture si copia solo verso il Mac: per copiare nel PC scegli un'altra cartella");
+        return;
     }
+    n = selection(p, &items);
+    if (n > 0 && F.active == 0 && p->caps) {
+        /* Catture shows two folders: one copy per folder, the second started when the first ends */
+        int k = 0, src0 = items[0].src;
+        fx_item *rest = malloc((size_t)n * sizeof *rest);
+        free(F.next_items);
+        F.next_items = NULL;
+        F.next_n = 0;
+        for (int i = 0; i < n; i++) {
+            if (items[i].src == src0) items[k++] = items[i];
+            else if (rest) rest[F.next_n++] = items[i];
+        }
+        if (F.next_n && src0 >= 1 && src0 <= 2) {
+            F.next_items = rest;
+            wcscpy(F.next_dir, F.capdir[2 - src0]);
+            rest = NULL;
+        } else {
+            F.next_n = 0;
+        }
+        free(rest);
+        if (src0 >= 1 && src0 <= 2) start_copy(FX_UPLOAD, items, k, F.capdir[src0 - 1]);
+    } else if (n > 0) {
+        start_copy(F.active == 0 ? FX_UPLOAD : FX_DOWNLOAD, items, n, F.p[0].lcwd);
+    }
+    if (n > 0 && F.copying) { memset(p->mark, 0, (size_t)p->items.n * sizeof *p->mark); p->nmark = 0; }
     free(items);
+}
+
+/* ---------- F8: to the Recycle Bin / the Mac's Trash, after the user says so ---------- */
+
+static bool can_delete(void)
+{
+    pane *p = &F.p[F.active];
+    if (p->nmark == 0 && !item_at(p, p->cur)) return false;
+    return p->remote ? remote_ok() : !F.busy;
+}
+
+static void delete_open(void)
+{
+    pane *p = &F.p[F.active];
+    if (!can_delete()) { MessageBeep(MB_OK); return; }
+    if (p->remote && F.level < RMCP_LEVEL_TRASH) {
+        set_status(true, L"Per eliminare sul Mac serve il server remmacc aggiornato (ricompila remmacc Server sul Mac)");
+        return;
+    }
+    free(F.del_items);
+    F.del_n = selection(p, &F.del_items);
+    if (F.del_n <= 0) { F.del_items = NULL; return; }
+    F.del_pane = F.active;
+    F.del_btn = 0;                              /* "Annulla": Enter alone never deletes */
+    F.modal = M_DELETE;
+    redraw();
+}
+
+static void delete_close(void)
+{
+    free(F.del_items);
+    F.del_items = NULL;
+    F.del_n = 0;
+    F.modal = M_NONE;
+    redraw();
+}
+
+static void delete_confirmed(void)
+{
+    pane *p = &F.p[F.del_pane];
+    cmd *c = calloc(1, sizeof *c);
+    if (!c) { delete_close(); return; }
+    if (p->remote) {
+        c->kind = C_TRASH;
+        snprintf(c->path, sizeof c->path, "%s", p->rcwd);
+        c->items = F.del_items;
+        c->nitems = F.del_n;
+        F.del_items = NULL;
+        delete_close();
+        if (post_cmd(c)) set_status(false, L"Spostamento nel Cestino del Mac…");
+        return;
+    }
+    c->kind = C_LTRASH;
+    if (!(c->lpaths = calloc((size_t)F.del_n, sizeof *c->lpaths))) { cmd_free(c); delete_close(); return; }
+    for (int i = 0; i < F.del_n; i++) {
+        wchar_t path[FX_LPATH];
+        item_lpath(p, &F.del_items[i], path, ARRAY_LEN(path));
+        if (!(c->lpaths[c->nlpaths] = _wcsdup(path))) break;
+        c->nlpaths++;
+    }
+    delete_close();
+    if (F.busy || c->nlpaths == 0) { cmd_free(c); MessageBeep(MB_OK); return; }
+    {
+        HANDLE t;
+        F.busy = true;
+        if (!(t = CreateThread(NULL, 0, ltrash_thread, c, 0, NULL))) { F.busy = false; cmd_free(c); return; }
+        CloseHandle(t);
+    }
+    set_status(false, L"Spostamento nel Cestino…");
 }
 
 static void name_open(void)
 {
     pane *p = &F.p[F.active];
     if (p->remote && !remote_ok()) { MessageBeep(MB_OK); return; }
+    if (p->caps) { set_status(true, L"In Catture non si creano cartelle"); return; }
     wcscpy(F.name, L"Nuova cartella");
     F.caret = (int)wcslen(F.name);
     F.fresh = true;
@@ -780,6 +1060,7 @@ static int do_action(int a)
     case A_PREVIEW: if (item_at(p, p->cur)) preview_cursor(); break;
     case A_COPY: copy_selected(); break;
     case A_MKDIR: name_open(); break;
+    case A_DELETE: delete_open(); break;
     case A_MARK: toggle_mark(p, p->cur); if (p->cur + 1 < nrows(p)) { p->cur++; ensure_visible(p); } break;
     case A_TAB: F.active ^= 1; redraw(); break;
     case A_REFRESH: refresh(p); break;
@@ -802,6 +1083,16 @@ static void on_done(cmd *c)
 {
     F.busy = false;
     redraw();
+    if (c->kind == C_LTRASH) {
+        pane *p = &F.p[0];
+        if (c->st == 0) set_status(false, L"%d elementi spostati nel Cestino di questo PC", c->nlpaths);
+        else if (c->st == ERROR_CANCELLED) set_status(true, L"Eliminazione annullata");
+        else set_status(true, L"Non tutto è stato spostato nel Cestino (errore %d)", c->st);
+        cmd_free(c);
+        if (p->caps) caps_go(NULL);
+        else if (p->root >= 0) local_go(p->lcwd, NULL);
+        return;
+    }
     if (c->st == -1 && c->kind != C_COPY) {
         F.connected = false;
         set_status(true, L"Server remmacc non raggiungibile%ls%ls", c->err[0] ? L": " : L"", c->err);
@@ -834,6 +1125,13 @@ static void on_done(cmd *c)
         }
         set_status(true, L"Cartella non creata: %ls", fx_status_text(c->st));
         break;
+    case C_TRASH:
+        if (c->n_fail == 0) set_status(false, L"%d elementi spostati nel Cestino del Mac", c->n_ok);
+        else set_status(true, L"%d spostati nel Cestino del Mac, %d no: %ls", c->n_ok, c->n_fail, fx_status_text(c->st));
+        cmd_free(c);
+        remote_go(F.p[1].rcwd, NULL);
+        return;
+    case C_LTRASH: break;
     case C_HEAD: {
         wchar_t where[RMCP_MAX_PATH + 1];
         to_wide(c->path, where, ARRAY_LEN(where));
@@ -863,8 +1161,21 @@ static void on_done(cmd *c)
         F.note[ARRAY_LEN(F.note) - 1] = 0;
         set_status(c->st != 0 || j->files_failed > 0, L"%ls", F.note);
         if (c->st < 0) F.connected = false;
+        if (up && F.next_n > 0 && F.next_items) {            /* Catture: now the other folder, unless stopped */
+            fx_item *items = F.next_items;
+            int n = F.next_n;
+            bool go_on = c->st == 0 && F.connected;
+            F.next_items = NULL;
+            F.next_n = 0;
+            cmd_free(c);
+            if (go_on) start_copy(FX_UPLOAD, items, n, F.next_dir);
+            free(items);
+            if (!F.copying && F.connected) remote_go(F.p[1].rcwd, NULL);
+            return;
+        }
         cmd_free(c);
         if (up) { if (F.connected) remote_go(F.p[1].rcwd, NULL); }
+        else if (F.p[0].caps) caps_go(NULL);
         else local_go(F.p[0].lcwd, NULL);
         return;
     }
@@ -974,7 +1285,9 @@ static void pane_path(int pi, wchar_t *out, size_t cap)
 {
     pane *p = &F.p[pi];
     out[0] = 0;
-    if (!p->remote) {
+    if (!p->remote && p->caps) {
+        _snwprintf(out, cap - 1, L"Catture  (Immagini\\remmacc + Video\\remmacc, le più recenti prima)");
+    } else if (!p->remote) {
         if (p->root < 0) return;
         _snwprintf(out, cap - 1, L"%ls%ls", F.lroots[p->root].label, p->lcwd + wcslen(F.lroots[p->root].path));
     } else if (p->rknown) {
@@ -1092,7 +1405,8 @@ static void draw_pane(int pi)
         } else if (!p->remote || p->rknown) {
             int nd = 0;
             for (int i = 0; i < p->items.n; i++) nd += p->items.v[i].dir;
-            _snwprintf(t, ARRAY_LEN(t) - 1, L"%d cartelle  ·  %d file", nd, p->items.n - nd);
+            if (p->caps) _snwprintf(t, ARRAY_LEN(t) - 1, L"%d catture", p->items.n);
+            else _snwprintf(t, ARRAY_LEN(t) - 1, L"%d cartelle  ·  %d file", nd, p->items.n - nd);
             text(f, CV_FONT_MONO_SMALL, t, DT_LEFT, C_FAINT);
         }
         t[ARRAY_LEN(t) - 1] = 0;
@@ -1139,7 +1453,8 @@ static void draw_keys(void)
     struct { int act; const wchar_t *key, *label; bool en; } k[] = {
         { A_PREVIEW, L"F3", L"Anteprima", on_item && (!p->remote || remote_ok()) },
         { A_COPY, L"F5", F.active == 0 ? L"Copia nel Mac" : L"Copia nel PC", can_copy() },
-        { A_MKDIR, L"F7", L"Nuova cartella", !p->remote || remote_ok() },
+        { A_MKDIR, L"F7", L"Nuova cartella", p->remote ? remote_ok() : !p->caps },
+        { A_DELETE, L"F8", L"Elimina", can_delete() },
         { A_MARK, L"Ins", L"Seleziona", on_item },
         { A_TAB, L"Tab", L"Altro pannello", true },
         { A_REFRESH, L"Ctrl+R", L"Aggiorna", !F.busy || !p->remote },
@@ -1247,6 +1562,54 @@ static void draw_ask(void)
     draw_buttons(d, b, 4, F.ask_btn);
 }
 
+/* F8: what goes, from where, where it can be got back; "Annulla" has the focus at first. */
+static void draw_delete(void)
+{
+    lay *L = &F.L;
+    pane *p = &F.p[F.del_pane];
+    int shown = MIN(F.del_n, 5);
+    rect_t d = dialog_rect(S(660), S(44 + 24 + 30 + 52 + 62) + S(22) * (shown + (F.del_n > shown)));
+    static const wchar_t *const b[2] = { L"Annulla", L"Sposta nel Cestino" };
+    wchar_t t[FX_LPATH + 160], where[FX_LPATH + 64];
+    int nd = 0, y;
+    for (int i = 0; i < F.del_n; i++) nd += F.del_items[i].dir;
+    L->dlg = d;
+    dialog_frame(d, p->remote ? L"Spostare nel Cestino del Mac?" : L"Spostare nel Cestino di questo PC?");
+    if (F.del_n == 1)
+        _snwprintf(t, ARRAY_LEN(t) - 1, nd ? L"1 cartella, con tutto il suo contenuto:" : L"1 file:");
+    else if (nd)
+        _snwprintf(t, ARRAY_LEN(t) - 1, L"%d elementi (%d file, %d cartelle con tutto il loro contenuto):", F.del_n, F.del_n - nd, nd);
+    else
+        _snwprintf(t, ARRAY_LEN(t) - 1, L"%d file:", F.del_n);
+    t[ARRAY_LEN(t) - 1] = 0;
+    y = d.y + S(44);
+    text((rect_t){ d.x + S(18), y, d.w - S(36), S(22) }, CV_FONT_MONO_SMALL, t, DT_LEFT, C_DIM);
+    y += S(24);
+    for (int i = 0; i < shown; i++) {
+        _snwprintf(t, ARRAY_LEN(t) - 1, F.del_items[i].dir ? L"  %ls/" : L"  %ls", F.del_items[i].name);
+        t[ARRAY_LEN(t) - 1] = 0;
+        text((rect_t){ d.x + S(18), y, d.w - S(36), S(22) }, F.del_items[i].dir ? CV_FONT_MONO_BOLD : CV_FONT_MONO, t,
+             DT_LEFT | DT_END_ELLIPSIS, F.del_items[i].dir ? C_DIR : C_TEXT);
+        y += S(22);
+    }
+    if (F.del_n > shown) {
+        _snwprintf(t, ARRAY_LEN(t) - 1, L"  … e altri %d", F.del_n - shown);
+        t[ARRAY_LEN(t) - 1] = 0;
+        text((rect_t){ d.x + S(18), y, d.w - S(36), S(22) }, CV_FONT_MONO_SMALL, t, DT_LEFT, C_DIM);
+        y += S(22);
+    }
+    pane_path(F.del_pane, where, ARRAY_LEN(where));
+    _snwprintf(t, ARRAY_LEN(t) - 1, L"da  %ls › %ls", p->remote ? L"mac" : L"pc", where);
+    t[ARRAY_LEN(t) - 1] = 0;
+    text((rect_t){ d.x + S(18), y + S(6), d.w - S(36), S(22) }, CV_FONT_MONO_SMALL, t, DT_LEFT | DT_PATH_ELLIPSIS, C_DIM);
+    text((rect_t){ d.x + S(18), d.y + d.h - S(108), d.w - S(36), S(22) }, CV_FONT_MONO_SMALL,
+         p->remote ? L"Si recuperano dal Cestino del Mac." : L"Si recuperano dal Cestino di Windows.", DT_LEFT | DT_END_ELLIPSIS, C_MARK);
+    text((rect_t){ d.x + S(18), d.y + d.h - S(86), d.w - S(36), S(22) }, CV_FONT_MONO_SMALL,
+         p->remote ? L"Un volume senza Cestino (rete) non viene toccato." : L"Se il Cestino non li può tenere, Windows chiede prima.",
+         DT_LEFT | DT_END_ELLIPSIS, C_DIM);
+    draw_buttons(d, b, 2, F.del_btn);
+}
+
 static void draw_preview(void)
 {
     lay *L = &F.L;
@@ -1272,7 +1635,11 @@ static void draw_preview(void)
     L->text_rows = MAX(1, (L->text.h - S(12)) / L->row_h);
     L->text_cols = MAX(1, (L->text.w - S(24)) / cw);
     cv_fill(&F.cv, L->text, S(6), 0xFF0B0D10u);
-    if (!v->is_text) {
+    if (v->img) {
+        preview_scale(L->text.w - S(12), L->text.h - S(12));
+        if (v->simg)
+            cv_blit(&F.cv, L->text.x + (L->text.w - v->sw) / 2, L->text.y + (L->text.h - v->sh) / 2, v->simg, v->sw, v->sh);
+    } else if (!v->is_text) {
         text(L->text, CV_FONT_MONO, v->dir ? L"(cartella)" : L"non è un file di testo: solo i dettagli", DT_CENTER, C_DIM);
     } else {
         v->top = MAX(0, MIN(v->top, MAX(0, v->nlines - L->text_rows)));
@@ -1290,7 +1657,9 @@ static void draw_preview(void)
     }
     {
         wchar_t hint[160];
-        if (v->is_text)
+        if (v->img && v->simg)
+            _snwprintf(hint, ARRAY_LEN(hint) - 1, L"%d%% della dimensione reale", (int)((int64_t)v->sw * 100 / MAX(1, v->iw)));
+        else if (v->is_text && !v->img)
             _snwprintf(hint, ARRAY_LEN(hint) - 1, L"righe %d–%d di %d%ls  ·  frecce e PagSu/PagGiù per scorrere", v->top + 1,
                        MIN(v->nlines, v->top + L->text_rows), v->nlines, v->truncated ? L" (le prime 64 KB)" : L"");
         else hint[0] = 0;
@@ -1332,6 +1701,7 @@ const u32 *fx_render(int *w, int *h)
     case M_NAME: draw_name(); break;
     case M_ASK: draw_ask(); break;
     case M_PREVIEW: draw_preview(); break;
+    case M_DELETE: draw_delete(); break;
     default: break;
     }
     F.dirty = false;
@@ -1349,7 +1719,7 @@ static int hit(int x, int y)
 {
     lay *L = &F.L;
     switch (F.modal) {
-    case M_NAME: case M_ASK: case M_PREVIEW:
+    case M_NAME: case M_ASK: case M_PREVIEW: case M_DELETE:
         for (int i = 0; i < L->ndlg_btn; i++) if (in(L->dlg_btn[i], x, y)) return A_DLG0 + i;
         if (F.modal == M_ASK && in(L->check, x, y)) return A_CHECK;
         return A_NONE;
@@ -1384,6 +1754,9 @@ static void dialog_button(int i)
         F.modal = M_NONE;
         preview_free();
         redraw();
+    } else if (F.modal == M_DELETE) {
+        if (i == 1) delete_confirmed();
+        else delete_close();
     }
 }
 
@@ -1530,6 +1903,18 @@ static int key_ask(UINT vk)
     return FX_REDRAW;
 }
 
+static int key_delete(UINT vk)
+{
+    switch (vk) {
+    case VK_ESCAPE: delete_close(); break;
+    case VK_RETURN: dialog_button(F.del_btn); break;
+    case VK_LEFT: case VK_RIGHT: case VK_TAB: F.del_btn ^= 1; break;
+    default: return FX_NONE;
+    }
+    redraw();
+    return FX_REDRAW;
+}
+
 static int key_roots(UINT vk)
 {
     int n = F.mpane == 0 ? F.nlroots : F.nrroots;
@@ -1556,6 +1941,7 @@ int fx_key(UINT vk, bool ctrl, bool shift, bool alt)
     case M_NAME: return key_name(vk, ctrl);
     case M_ASK: return key_ask(vk);
     case M_ROOTS: return key_roots(vk);
+    case M_DELETE: return key_delete(vk);
     default: break;
     }
     if (alt && (vk == VK_F1 || vk == VK_F2)) return do_action(vk == VK_F1 ? A_CHIP0 : A_CHIP1);
@@ -1565,6 +1951,7 @@ int fx_key(UINT vk, bool ctrl, bool shift, bool alt)
     case VK_F3: return do_action(A_PREVIEW);
     case VK_F5: return do_action(A_COPY);
     case VK_F7: return do_action(A_MKDIR);
+    case VK_F8: return do_action(A_DELETE);
     case VK_INSERT: case VK_SPACE: return do_action(A_MARK);
     case VK_RETURN: activate(p); break;
     case VK_BACK: case VK_LEFT: go_up(p); break;
@@ -1708,6 +2095,21 @@ static void fill_local_roots(void)
         }
         CoTaskMemFree(p);
     }
+    /* Catture (step 4): screenshots and recordings together, even before the folders exist */
+    for (int k = 0; k < 2; k++) {
+        PWSTR p = NULL;
+        F.capdir[k][0] = 0;
+        if (SUCCEEDED(SHGetKnownFolderPath(k ? &FOLDERID_Videos : &FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, NULL, &p)) && p &&
+            wcslen(p) + 10 < FX_LPATH)
+            fx_path_join(F.capdir[k], FX_LPATH, p, L"remmacc");
+        CoTaskMemFree(p);
+    }
+    if (F.nlroots < MAX_LROOTS && (F.capdir[0][0] || F.capdir[1][0])) {
+        lroot *r = &F.lroots[F.nlroots++];
+        wcscpy(r->label, L"Catture");
+        r->path[0] = 0;
+        r->caps = true;
+    }
 }
 
 bool fx_visible(void) { return F.open && F.visible; }
@@ -1736,15 +2138,17 @@ void fx_hide(void)
     if (!F.visible) return;
     F.visible = false;
     F.hover = A_NONE;
-    if (F.modal == M_ROOTS || F.modal == M_PREVIEW || F.modal == M_NAME) {
+    if (F.modal == M_ROOTS || F.modal == M_PREVIEW || F.modal == M_NAME || F.modal == M_DELETE) {
         if (F.modal == M_PREVIEW) preview_free();
+        if (F.modal == M_DELETE) delete_close();     /* never confirmed while hidden */
         F.modal = M_NONE;
     }
 }
 
-void fx_open(HWND notify, const char *host, int dpi)
+void fx_open(HWND notify, const char *host, int level, int dpi)
 {
     if (F.open && strcmp(F.host, host)) fx_close();           /* another Mac: start over */
+    F.level = level;
     if (F.open) {
         F.visible = true;
         cv_set_dpi(&F.cv, dpi);
@@ -1809,6 +2213,12 @@ void fx_close(void)
     F.pending = NULL;
     LeaveCriticalSection(&F.cs);
     preview_free();
+    free(F.del_items);
+    F.del_items = NULL;
+    F.del_n = 0;
+    free(F.next_items);
+    F.next_items = NULL;
+    F.next_n = 0;
     for (int i = 0; i < 2; i++) {
         fx_list_free(&F.p[i].items);
         free(F.p[i].mark);

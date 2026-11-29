@@ -45,6 +45,8 @@ int  cv_s(const canvas *c, int dip);          /* DIPs -> pixels */
 /* Rounded rectangle; the rect may extend outside the canvas (e.g. square top corners). */
 void cv_fill(canvas *c, rect_t r, int radius, u32 argb);
 void cv_outline(canvas *c, rect_t r, int radius, u32 argb);   /* 1 px hairline inside r */
+/* An opaque picture (BGRA, alpha ignored) copied at 1:1 with its top-left at x, y, clipped. */
+void cv_blit(canvas *c, int x, int y, const u32 *px, int w, int h);
 void cv_text(canvas *c, rect_t r, int font, const wchar_t *s, int n, UINT fmt, u32 argb);
 int  cv_text_w(canvas *c, int font, const wchar_t *s, int n);
 int  cv_char_at(canvas *c, int font, const wchar_t *s, int n, int x);   /* caret index nearest to x */

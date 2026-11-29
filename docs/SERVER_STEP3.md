@@ -33,7 +33,7 @@ No bugs were found. The limits were structural:
 ## Protocol (shared/rmcp.h)
 
 **Compatibility.**
-- `ServerInfo.version` now carries the server's level. `RMCP_LEVEL_STEP3 = 2`; it was 1.
+- `ServerInfo.version` now carries the server's level. `RMCP_LEVEL_STEP3 = 2`; it was 1. Step 4b raised it to `RMCP_LEVEL_TRASH = 3` (F_TRASH); the client offers F8 on the Mac only to a level-3 server and asks for the Mac to be rebuilt otherwise.
 - The client sends step-3 messages only to a level-2 server.
 - The server sends its own only after the client asked for them (CLIP_ENABLE, AUDIO_SET).
 - So the new client works with an old server, without the new features, and the old client works with the new server.
@@ -70,6 +70,7 @@ The clipboard payload is a sequence of `u8 kind, u32 len, bytes`, each kind at m
 | F_READ | F_DATA: 60 KB at most per chunk |
 | F_WRITE | a status for each chunk |
 | F_CLOSE (commit or not) | a status |
+| F_TRASH (step 4b, `RMCP_LEVEL_TRASH = 3`) | a status: moved to the Trash, never deleted for good. A root is refused (DENIED); the last name is not followed, so a link itself goes to the Trash; a volume without a Trash answers `F_NO_TRASH` |
 
 - Paths are absolute UTF-8 strings: at most 4096 bytes, no `.` or `..` component, no empty components.
 

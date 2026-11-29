@@ -24,7 +24,7 @@ void sysinfo_fill(rmcp_info *info)
         CFDictionaryRef session = CGSessionCopyCurrentDictionary();
 
         memset(info, 0, sizeof *info);
-        info->version = RMCP_LEVEL_STEP3;     /* what this server understands (rmcp.h) */
+        info->version = RMCP_LEVEL_TRASH;     /* what this server understands (rmcp.h) */
         copy_utf8(info->name, sizeof info->name, (__bridge NSString *)name);
         if (name) CFRelease(name);
         if (sysctlbyname("hw.model", model, &mlen, NULL, 0) == 0) model[mlen < sizeof model ? mlen : sizeof model - 1] = 0;

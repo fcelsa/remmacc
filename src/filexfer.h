@@ -3,11 +3,17 @@
  * Mac on the right, as in a two-panel file manager with a terminal look. It is drawn with the
  * canvas like the bars, so it works in full screen too, without leaving the remote screen.
  *
- *   - Copy either way (F5), new folder (F7), preview (F3: details, and the text of a text file).
- *     Nothing is deleted or renamed (user, 2026-11-28). Files dragged from Explorer onto the Mac
- *     panel are copied there.
+ *   - Copy either way (F5), new folder (F7), preview (F3: details, the text of a text file, the
+ *     picture of an image of this PC). Nothing is renamed (user, 2026-11-28). Files dragged from
+ *     Explorer onto the Mac panel are copied there.
+ *   - F8 (step 4b, user 2026-11-29): to the Recycle Bin of this PC or the Mac's Trash, on both
+ *     sides wherever the panel may go, always after a question on screen whose default is
+ *     "Annulla". Never deleted for good: Windows asks itself about an item its Recycle Bin cannot
+ *     take, and a Mac volume without a Trash is left alone.
  *   - This PC: only the user's standard folders (Desktop, Documents, Downloads, Pictures, Music,
- *     Videos), never above them, and no links or junctions (user, 2026-11-29).
+ *     Videos), never above them, and no links or junctions (user, 2026-11-29); plus "Catture"
+ *     (step 4b): Pictures\remmacc and Videos\remmacc together, newest first, Enter opens a
+ *     capture in its Windows app.
  *   - The Mac: the server's roots (home and the volumes), through its files.c on a connection of
  *     its own, run by a worker thread (fxeng.c).
  *   - Closing the panel (Esc) only hides it: a copy goes on, and comes back to ask about a file
@@ -27,7 +33,9 @@
 enum { FX_NONE, FX_REDRAW, FX_HIDE, FX_SHOW, FX_NOTE };
 enum { FX_CURSOR_ARROW, FX_CURSOR_HAND, FX_CURSOR_IBEAM };
 
-void fx_open(HWND notify, const char *host, int dpi);   /* shows the panel (a new Mac: starts over) */
+/* Shows the panel (a new Mac: starts over). level: the server's ServerInfo.version (F8 on the Mac
+   needs RMCP_LEVEL_TRASH). */
+void fx_open(HWND notify, const char *host, int level, int dpi);
 void fx_hide(void);                                     /* hidden; the connection and a copy go on */
 void fx_close(void);                                    /* stops everything and frees it */
 bool fx_visible(void);

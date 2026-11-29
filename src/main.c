@@ -15,6 +15,7 @@
 #include "srv_link.h"
 #include "srv_session.h"
 #include "filexfer.h"
+#include "shot.h"
 #include <objbase.h>
 #include <shellapi.h>
 #include <math.h>
@@ -135,6 +136,7 @@ static struct app {
     HHOOK kbhook;
 
     wchar_t host[256], user[128];
+    wchar_t mac_name[64];    /* the Mac's name from Screen Sharing (screenshot file names) */
     int port;
     bool remember;
 
@@ -573,6 +575,7 @@ static const fsbar_item k_bar_items[] = {          /* full screen */
     { ID_VIEW_ONLY, FSBAR_ICON, L"", L"Solo visualizzazione", false },
     { ID_CLIPBOARD, FSBAR_ICON, L"", L"Appunti condivisi con il Mac (testo formattato; immagini fino a 1 MB)", false },
     { ID_FILES, FSBAR_ICON, L"\xE8B7", L"Trasferimento file tra questo PC e il Mac", false },
+    { ID_SHOT, FSBAR_ICON, L"\xE722", L"Screenshot del Mac: negli appunti e in Immagini\\remmacc (Ctrl+Alt+S)", false },
     { 0, FSBAR_SEP, NULL, NULL, false },
     { ID_SEND_CMD_TAB, FSBAR_ICON, L"", L"Invia Command+Tab", false },
     { ID_SEND_CMD_SPACE, FSBAR_ICON, L"", L"Invia Command+Spazio (Spotlight)", false },
@@ -594,6 +597,7 @@ static const fsbar_item k_dock_items[] = {         /* windowed: docked at the to
     { ID_VIEW_ONLY, FSBAR_ICON, L"", L"Solo visualizzazione", false },
     { ID_CLIPBOARD, FSBAR_ICON, L"", L"Appunti condivisi con il Mac (testo formattato; immagini fino a 1 MB)", false },
     { ID_FILES, FSBAR_ICON, L"\xE8B7", L"Trasferimento file tra questo PC e il Mac", false },
+    { ID_SHOT, FSBAR_ICON, L"\xE722", L"Screenshot del Mac: negli appunti e in Immagini\\remmacc (Ctrl+Alt+S)", false },
     { 0, FSBAR_SEP, NULL, NULL, false },
     { ID_SEND_CMD_TAB, FSBAR_ICON, L"", L"Invia Command+Tab", false },
     { ID_SEND_CMD_SPACE, FSBAR_ICON, L"", L"Invia Command+Spazio (Spotlight)", false },
@@ -1307,6 +1311,7 @@ static void bar_sync(void)
         fsbar_set_enabled(b, ID_REFRESH, g.connected);
         fsbar_set_enabled(b, ID_FILES, g.connected && g.srv_ok && g.srv_level >= RMCP_LEVEL_STEP3);
         fsbar_set_checked(b, ID_FILES, fx_visible());
+        fsbar_set_enabled(b, ID_SHOT, g.connected && !fx_visible());
     }
     bar_redraw();
 }
@@ -1394,6 +1399,7 @@ static void pop_build(void)
     menu_sep(m);
     menu_chips(m, L"Invia al Mac", send_ids, send_l, 3, -1, g.connected && !g.view_only);
     if (!g.fullscreen) menu_action(m, ID_FIT_WINDOW, L"Finestra a dimensione reale (1:1)", NULL, g.connected);
+    menu_action(m, ID_SHOT, L"Screenshot del Mac", L"Ctrl+Alt+S", g.connected && !fx_visible());
     menu_sep(m);
     {
         char h[256];
@@ -2144,7 +2150,7 @@ static void files_show(void)
     if (!g.client || !g.connected || !g.srv_ok || g.srv_level < RMCP_LEVEL_STEP3) return;
     to_utf8(g.host, h, sizeof h);
     release_input();                    /* nothing stays pressed on the Mac while the panel has the keys */
-    fx_open(g.main, h, (int)GetDpiForWindow(g.main));
+    fx_open(g.main, h, g.srv_level, (int)GetDpiForWindow(g.main));
     g.fx_upload = true;
     DragAcceptFiles(g.view, TRUE);
     SetTimer(g.view, TIMER_FX_BLINK, GetCaretBlinkTime(), NULL);
@@ -2161,6 +2167,17 @@ static void files_hide(void)
     g.fx_tracking = false;
     bar_sync();
     draw();
+}
+
+/* Step 4a: the picture as shown, without the bar or the panels, to the clipboard and Pictures\remmacc. */
+static void take_shot(void)
+{
+    wchar_t msg[200];
+    u32 *px;
+    int w = 0, h = 0;
+    if (!g.rnd || !g.client || !g.connected || g.cs_visible) return;
+    px = render_snapshot(g.rnd, &w, &h);
+    if (!shot_take(g.main, px, w, h, g.mac_name[0] ? g.mac_name : g.host, msg, ARRAY_LEN(msg))) bar_note(msg, BAR_NOTE_MS);
 }
 
 static void files_close(void)
@@ -2266,6 +2283,8 @@ static void on_rfb_event(WPARAM type, LPARAM lp)
         g.need_full = true;
         compute_dst();
         set_title(ev->text);
+        if (!MultiByteToWideChar(CP_UTF8, 0, ev->text, -1, g.mac_name, (int)ARRAY_LEN(g.mac_name))) g.mac_name[0] = 0;
+        g.mac_name[ARRAY_LEN(g.mac_name) - 1] = 0;
         SetFocus(g.view);
         InvalidateRect(g.view, NULL, FALSE);
         break;
@@ -2611,6 +2630,12 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             set_fullscreen(!g.fullscreen);
             return 0;
         }
+        /* Ctrl+Alt+S: screenshot of the Mac (local, step 4a); its key-up is not sent either. */
+        if (wp == 'S' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000) && !g.cs_visible &&
+            !fx_visible()) {
+            if (down && !(lp & (1 << 30))) take_shot();      /* not on auto-repeat */
+            return 0;
+        }
         /* Ctrl+Alt+Home: full-screen bar on/off (local, like the Remote Desktop client). */
         if (down && wp == VK_HOME && g.fullscreen && (GetKeyState(VK_CONTROL) & 0x8000) &&
             (GetKeyState(VK_MENU) & 0x8000)) {
@@ -2750,6 +2775,9 @@ static void on_command(int id)
         if (g.audio_mode == RMCP_AUDIO_OFF) g.audio_on = false;
         bar_note(g.audio_mode == RMCP_AUDIO_CLIENT ? L"Audio del Mac sul PC (il Mac resta in silenzio)"
                  : g.audio_mode == RMCP_AUDIO_BOTH ? L"Audio del Mac sul PC e sul Mac" : L"Audio del Mac spento", BAR_NOTE_MS);
+        break;
+    case ID_SHOT:
+        take_shot();
         break;
     case ID_FILES:            /* the bar button and the menu: open or close the panel */
         if (fx_visible()) files_hide();
@@ -2925,6 +2953,12 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_SRVS:
         on_srvs_event(wp, lp);
         return 0;
+    case WM_APP_SHOT: {
+        wchar_t note[260];
+        shot_finished(lp, note, ARRAY_LEN(note));
+        if (!g.quitting) bar_note(note, 4000);
+        return 0;
+    }
     case WM_APP_CLIPBIG:
         bar_note(wp ? L"Immagine degli appunti oltre 1 MB: non inviata al Mac (usa il trasferimento file)"
                     : L"Appunti del Mac oltre 1 MB: non copiati (per le immagini grandi usa il trasferimento file)", 8000);
@@ -2988,6 +3022,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         g.quitting = true;
         fx_close();
+        shot_shutdown();
         clipsync_shutdown();
         KillTimer(hwnd, TIMER_STATS);
         disconnect();

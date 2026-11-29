@@ -285,6 +285,16 @@ int wmain(void)
     CHECK(fxe_mkdir(&e, "/home/newdir") == RMCP_F_OK && exists(g_box, L"home/newdir"), "mkdir");
     CHECK(fxe_mkdir(&e, "/home/newdir") == RMCP_F_EXISTS, "mkdir twice: exists");
     CHECK(fxe_mkdir(&e, "/outside2") == RMCP_F_OUTSIDE, "mkdir outside refused");
+    /* step 4b: to the Trash (the sandbox's is "box.trash" beside it), never a root or outside */
+    CHECK(fxe_mkdir(&e, "/home/gone") == RMCP_F_OK && fxe_trash(&e, "/home/gone") == RMCP_F_OK && !exists(g_box, L"home/gone") &&
+          exists(g_box, L"..\\box.trash\\gone-1"), "trash a folder");
+    write_file(g_box, L"home/gone.txt", "x", 1);
+    CHECK(fxe_trash(&e, "/home/gone.txt") == RMCP_F_OK && exists(g_box, L"..\\box.trash\\gone.txt-1"), "trash a file");
+    CHECK(fxe_trash(&e, "/home/gone.txt") == RMCP_F_NOT_FOUND, "trash a missing file");
+    CHECK(fxe_trash(&e, "/home") == RMCP_F_DENIED && exists(g_box, L"home/a.txt"), "a root is never trashed");
+    CHECK(fxe_trash(&e, "/vol") == RMCP_F_DENIED, "a volume is never trashed");
+    CHECK(fxe_trash(&e, "/outside/secret.txt") == RMCP_F_OUTSIDE && exists(g_box, L"outside/secret.txt"), "trash outside refused");
+    CHECK(fxe_trash(&e, "/home/../outside") == RMCP_F_INVALID && fxe_trash(&e, "/") == RMCP_F_INVALID, "trash: bad paths refused");
     {
         uint8_t h[64];
         size_t got = 0;

@@ -41,6 +41,7 @@
 #define ID_AUDIO_BOTH      1183      /* on the PC and on the Mac */
 #define ID_AUDIO_OFF       1184
 #define ID_FILES           1185      /* the file-transfer window */
+#define ID_SHOT            1186      /* screenshot of the Mac (step 4a) */
 #define ID_FULLSCREEN      1010
 #define ID_FIT_WINDOW      1014
 #define ID_REFRESH         1015

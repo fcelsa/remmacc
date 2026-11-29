@@ -1,5 +1,6 @@
 /* File-transfer engine: see fxeng.h. */
 #include "fxeng.h"
+#include <shellapi.h>
 #include <stdio.h>
 #include <wchar.h>
 
@@ -81,6 +82,7 @@ static bool list_add(fx_list *l, const wchar_t *name, bool dir, uint64_t size, i
     l->v[l->n].dir = dir;
     l->v[l->n].size = size;
     l->v[l->n].mtime = mtime;
+    l->v[l->n].src = 0;
     l->n++;
     return true;
 }
@@ -136,6 +138,7 @@ const wchar_t *fx_status_text(int st)
     case RMCP_F_IS_DIR: return L"è una cartella";
     case RMCP_F_NO_SPACE: return L"spazio esaurito";
     case RMCP_F_BUSY: return L"troppi file aperti";
+    case RMCP_F_NO_TRASH: return L"il volume non ha un Cestino: non eliminato";
     default: return L"connessione con il server interrotta";
     }
 }
@@ -230,6 +233,43 @@ int fxe_mkdir(fxe *e, const char *path)
     if (!tx(e, rmcp_put_fpath(e->sbuf, BUF, RMCP_F_MKDIR, id, path)) || !rx(e, &n)) return -1;
     if (!rmcp_get_fstatus(e->rbuf, n, &rid, &st) || rid != id) return -1;
     return st;
+}
+
+int fxe_trash(fxe *e, const char *path)
+{
+    uint32_t id = e->next_id++, rid;
+    uint8_t st;
+    size_t n;
+    if (!tx(e, rmcp_put_fpath(e->sbuf, BUF, RMCP_F_TRASH, id, path)) || !rx(e, &n)) return -1;
+    if (!rmcp_get_fstatus(e->rbuf, n, &rid, &st) || rid != id) return -1;
+    return st;
+}
+
+int fx_local_trash(const wchar_t *const *paths, int n)
+{
+    SHFILEOPSTRUCTW op;
+    size_t len = 1;
+    wchar_t *list, *q;
+    int r;
+    if (n <= 0) return 0;
+    for (int i = 0; i < n; i++) len += wcslen(paths[i]) + 1;
+    if (!(list = malloc(len * sizeof *list))) return ERROR_NOT_ENOUGH_MEMORY;
+    q = list;
+    for (int i = 0; i < n; i++) { size_t l = wcslen(paths[i]) + 1; memcpy(q, paths[i], l * sizeof *q); q += l; }
+    *q = 0;                                  /* the list ends with an empty name */
+    memset(&op, 0, sizeof op);
+    op.wFunc = FO_DELETE;
+    op.pFrom = list;
+    /*
+     * To the Recycle Bin, without Windows' own questions (the panel asked already), except one:
+     * an item the Recycle Bin cannot take (too big, a drive without one) would be deleted for good,
+     * and FOF_WANTNUKEWARNING makes Windows ask about that instead.
+     */
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
+    r = SHFileOperationW(&op);
+    free(list);
+    if (r == 0 && op.fAnyOperationsAborted) return ERROR_CANCELLED;
+    return r;
 }
 
 static int ropen(fxe *e, const char *path, uint8_t mode, uint64_t size, int64_t mtime, uint32_t *h, uint64_t *rsize, int64_t *rmtime)

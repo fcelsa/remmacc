@@ -3,7 +3,8 @@
  * own, the Windows side's files, and the copies in both directions. No UI: filexfer.c runs it on
  * its worker thread, tests/fx_test.c against files.c itself.
  *
- * Copies (user, 2026-11-28: copy both ways and new folders only, nothing deleted or renamed):
+ * Copies (user, 2026-11-28: copy both ways and new folders only, nothing renamed; since step 4b
+ * items can go to the Recycle Bin / the Mac's Trash, after the user confirmed it in the panel):
  *   - folders are copied whole; an existing folder at the destination is merged into;
  *   - a file that exists at the destination is replaced, kept alongside ("name (2).ext") or
  *     skipped, as the ask callback answers (optionally for all the rest);
@@ -41,6 +42,7 @@ typedef struct fx_item {
     bool dir;
     uint64_t size;
     int64_t mtime;                        /* seconds since 1970, UTC */
+    uint8_t src;                          /* the panel's own use (which captures folder); 0 here */
 } fx_item;
 
 typedef struct fx_list { fx_item *v; int n, cap; } fx_list;
@@ -56,11 +58,16 @@ int fxe_list(fxe *e, const char *path, fx_list *out);
 int fxe_stat(fxe *e, const char *path, rmcp_fentry *out);
 int fxe_mkdir(fxe *e, const char *path);
 int fxe_read_head(fxe *e, const char *path, uint8_t *buf, size_t cap, size_t *got);
+/* Step 4b: to the Mac's Trash (a server at RMCP_LEVEL_TRASH; the caller asked the user first). */
+int fxe_trash(fxe *e, const char *path);
 bool fxe_ping(fxe *e);
 
 /* Windows side. fx_local_list: 0 or a Win32 error. */
 int fx_local_list(const wchar_t *dir, fx_list *out);
 int fx_local_drives(wchar_t (*roots)[8], int max);     /* "C:\", local drives only (no network ones) */
+/* Step 4b: full paths to the Recycle Bin, never deleted for good without Windows asking.
+   0, or the SHFileOperation result (ERROR_CANCELLED when the user said no to Windows). */
+int fx_local_trash(const wchar_t *const *paths, int n);
 void fx_path_join(wchar_t *out, size_t cap, const wchar_t *dir, const wchar_t *name);
 bool fx_rpath_join(char *out, size_t cap, const char *dir, const wchar_t *name);
 bool fx_rpath_parent(char *path);                       /* in place; false at "/" */

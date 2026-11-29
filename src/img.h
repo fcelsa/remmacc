@@ -13,6 +13,9 @@
 bool img_decode(const u8 *data, size_t len, u32 **px, int *w, int *h);
 /* 32-bit BGRA -> PNG file bytes. The caller frees. */
 u8 *img_encode_png(const u32 *px, int w, int h, size_t *outlen);
+/* The same with alpha ignored (a 24-bit PNG), on any thread where COM is initialised: it makes a
+   WIC factory of its own (screenshots, shot.c). */
+u8 *img_encode_png_opaque(const u32 *px, int w, int h, size_t *outlen);
 /* Windows DIB (CF_DIB / CF_DIBV5 contents) -> PNG file bytes. The caller frees. */
 u8 *img_dib_to_png(const u8 *dib, size_t len, size_t *outlen);
 /* 32-bit BGRA -> CF_DIB global memory (bottom-up, BI_RGB). NULL on failure. */

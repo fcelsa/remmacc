@@ -57,14 +57,15 @@ done:
     return ok;
 }
 
-u8 *img_encode_png(const u32 *px, int w, int h, size_t *outlen)
+/* opaque: alpha ignored, written as a 24-bit PNG (WIC converts from the 32-bit source). */
+static u8 *encode_png(IWICImagingFactory *f, const u32 *px, int w, int h, bool opaque, size_t *outlen)
 {
-    IWICImagingFactory *f = factory();
     IStream *ms = NULL;
     IWICBitmapEncoder *enc = NULL;
     IWICBitmapFrameEncode *fe = NULL;
     IPropertyBag2 *bag = NULL;
-    WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
+    IWICBitmap *src = NULL;
+    WICPixelFormatGUID pf = opaque ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
     STATSTG stat;
     HGLOBAL hg = NULL;
     u8 *out = NULL;
@@ -75,28 +76,53 @@ u8 *img_encode_png(const u32 *px, int w, int h, size_t *outlen)
         FAILED(IWICBitmapEncoder_CreateNewFrame(enc, &fe, &bag)) ||
         FAILED(IWICBitmapFrameEncode_Initialize(fe, bag)) ||
         FAILED(IWICBitmapFrameEncode_SetSize(fe, (UINT)w, (UINT)h)) ||
-        FAILED(IWICBitmapFrameEncode_SetPixelFormat(fe, &pf)) ||
-        !IsEqualGUID(&pf, &GUID_WICPixelFormat32bppBGRA) ||
-        FAILED(IWICBitmapFrameEncode_WritePixels(fe, (UINT)h, (UINT)w * 4, (UINT)w * h * 4, (BYTE *)px)) ||
-        FAILED(IWICBitmapFrameEncode_Commit(fe)) ||
+        FAILED(IWICBitmapFrameEncode_SetPixelFormat(fe, &pf)))
+        goto done;
+    if (opaque) {
+        if (FAILED(IWICImagingFactory_CreateBitmapFromMemory(f, (UINT)w, (UINT)h, &GUID_WICPixelFormat32bppBGR, (UINT)w * 4,
+                                                             (UINT)w * h * 4, (BYTE *)px, &src)) ||
+            FAILED(IWICBitmapFrameEncode_WriteSource(fe, (IWICBitmapSource *)src, NULL)))
+            goto done;
+    } else if (!IsEqualGUID(&pf, &GUID_WICPixelFormat32bppBGRA) ||
+               FAILED(IWICBitmapFrameEncode_WritePixels(fe, (UINT)h, (UINT)w * 4, (UINT)w * h * 4, (BYTE *)px))) {
+        goto done;
+    }
+    if (FAILED(IWICBitmapFrameEncode_Commit(fe)) ||
         FAILED(IWICBitmapEncoder_Commit(enc)) ||
         FAILED(IStream_Stat(ms, &stat, STATFLAG_NONAME)) ||
         FAILED(GetHGlobalFromStream(ms, &hg)))
         goto done;
     if (stat.cbSize.QuadPart == 0 || stat.cbSize.QuadPart > 0x7FFFFFFF) goto done;
     {
-        const u8 *src = GlobalLock(hg);
-        if (src && (out = malloc((size_t)stat.cbSize.QuadPart)) != NULL) {
-            memcpy(out, src, (size_t)stat.cbSize.QuadPart);
+        const u8 *mem = GlobalLock(hg);
+        if (mem && (out = malloc((size_t)stat.cbSize.QuadPart)) != NULL) {
+            memcpy(out, mem, (size_t)stat.cbSize.QuadPart);
             *outlen = (size_t)stat.cbSize.QuadPart;
         }
-        if (src) GlobalUnlock(hg);
+        if (mem) GlobalUnlock(hg);
     }
 done:
+    RELEASE(src, IWICBitmap);
     RELEASE(bag, IPropertyBag2);
     RELEASE(fe, IWICBitmapFrameEncode);
     RELEASE(enc, IWICBitmapEncoder);
     RELEASE(ms, IStream);
+    return out;
+}
+
+u8 *img_encode_png(const u32 *px, int w, int h, size_t *outlen)
+{
+    return encode_png(factory(), px, w, h, false, outlen);
+}
+
+u8 *img_encode_png_opaque(const u32 *px, int w, int h, size_t *outlen)
+{
+    IWICImagingFactory *f = NULL;
+    u8 *out;
+    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&f)))
+        return NULL;
+    out = encode_png(f, px, w, h, true, outlen);
+    IWICImagingFactory_Release(f);
     return out;
 }
 

@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force build | Out-Null
 $src = @("src\main.c", "src\rfb.c", "src\rfb_auth.c", "src\rfb_decode.c", "src\rfb_apple.c", "src\rfb_flow.c", "src\rfb_attn.c", "src\mvs.c",
          "src\inflate.c", "src\crypto.c", "src\net.c", "src\keymap.c", "src\render_d3d11.c", "src\fsbar.c",
          "src\canvas.c", "src\connscreen.c", "src\menu.c", "src\notice.c", "src\clip.c", "src\clipsync.c", "src\img.c", "src\log.c",
-         "src\srv_link.c", "src\srv_session.c", "src\noise_cng.c", "src\vdec_mf.c", "src\audio.c", "src\fxeng.c", "src\filexfer.c",
+         "src\srv_link.c", "src\srv_session.c", "src\noise_cng.c", "src\vdec_mf.c", "src\audio.c", "src\fxeng.c", "src\filexfer.c", "src\shot.c",
          "shared\noise.c", "shared\rmcp.c")
 
 $warn = @("-Wall", "-Wextra", "-Wshadow", "-Wformat=2", "-Wformat-security", "-Wnull-dereference",

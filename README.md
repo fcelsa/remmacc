@@ -62,6 +62,7 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
     - **Display n/m ▾** picks the Mac display to show (enabled when the Mac has more than one);
     - toggles: Ctrl as ⌘, capture system keys, view only, shared clipboard;
     - **file transfer** (the folder icon): opens or closes the file panel, with a server that has it;
+    - **screenshot** (the camera icon, or `Ctrl+Alt+S`): the Mac's picture as shown, without the bar or the panels, copied to the clipboard and saved as a PNG in *Pictures\remmacc* (`remmacc-<Mac>-<date>-<time>.png`, never overwritten);
     - send ⌘Tab, Spotlight, Mission Control; refresh;
     - full screen, disconnect.
 - **The ⋯ menu** holds everything else. Choices are rows of chips rather than submenus:
@@ -71,7 +72,7 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
   - toggles: reduce the picture on a slow link, pointer first during animations, what you type first (experimental), full-screen bar from the top edge, **full screen as soon as connected**;
   - **PC monitor for full screen** (when there is more than one): where the window is, or a given monitor (remembered by its device name);
   - send Force Quit, Command+Q, Lock screen;
-  - window at real size (1:1);
+  - window at real size (1:1), screenshot of the Mac;
   - the remmacc server: pair (string from the clipboard), use it for picture and input, forget it;
   - about, exit.
   - `Esc` or a click outside closes it.
@@ -143,8 +144,10 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
 - macOS asks once for **System Audio Recording** for remmaccd (Privacy & Security). The bar shows "audio AAC" while sound arrives.
 
 **File transfer** (`filexfer.c`, `fxeng.c`; on the Mac `files.c`; step 3, with the server): **⋯ menu → Trasferimento file…** opens a two-panel file manager drawn over the remote screen (also in full screen), this PC on the left and the Mac on the right, with a terminal look. `Esc` hides it; a copy goes on.
-- **Copy both ways** (`F5` from the active panel, the clickable key bar, or drag files from Explorer onto the Mac panel) and **new folder** (`F7`). Nothing is deleted or renamed (user, 2026-11-28).
-- **Preview** (`F3`, or `Enter` on a file): name, path, type, size, date, and the first 64 KB of a text file (UTF-8, UTF-16 or Windows-1252); other files show the details only.
+- **Copy both ways** (`F5` from the active panel, the clickable key bar, or drag files from Explorer onto the Mac panel) and **new folder** (`F7`). Nothing is renamed.
+- **Elimina** (`F8`, both panels, every folder they can show): after a question on screen whose default is *Annulla*, the selection goes to the **Recycle Bin** of this PC or the **Trash** of the Mac, never deleted for good (Windows asks itself about an item its Recycle Bin cannot take; a Mac volume without a Trash, such as most network shares, is left alone). On the Mac it needs the server from step 4b (protocol level 3).
+- **Preview** (`F3`, or `Enter` on a file): name, path, type, size, date, and the first 64 KB of a text file (UTF-8, UTF-16 or Windows-1252); an **image of this PC** is shown scaled to fit, with its size in pixels; other files show the details only.
+- **Catture** (the last root of this PC): screenshots (*Pictures\remmacc*) and, later, recordings (*Videos\remmacc*) together, newest first. `Enter` opens one in its Windows app; `F5` copies it to the Mac; `F8` moves it to the Recycle Bin.
 - **Only the user's space.** On the Mac: the home folder and the volumes mounted under /Volumes (external disks, shares). Every path is checked by syntax (absolute, no `.` or `..`) and, resolved with its links, against those roots; a link that leads outside is not shown and cannot be opened. On the PC: only the user's standard folders (Desktop, Documents, Downloads, Pictures, Music, Videos), never above them, and no links or junctions.
 - Folders are copied whole and merged into an existing one. A file that exists is **replaced, kept alongside** ("name (2).ext") **or skipped**, as you answer (optionally for all). Each file is written under a hidden temporary name and gets its own only when complete: a cancelled or failed copy leaves nothing behind. Modification times are kept.
 - The panels hide hidden names (`.` files, Windows hidden and system files); folder copies take hidden files too (`.git`…), but not Windows system files (`desktop.ini`, `Thumbs.db`), links, or the Mac's own clutter (`.DS_Store`, `._` files).
