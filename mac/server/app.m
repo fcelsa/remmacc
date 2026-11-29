@@ -3,21 +3,20 @@
  * menu bar, with the state, the permissions, pairing, the paired PCs and the settings in its menu.
  * The server (server.c) runs on its own thread inside this process.
  *
- * How it starts:
- *   - normally as the login agent that the app registers with macOS (SMAppService, agent.plist in
- *     the bundle): started at login, restarted by launchd after a crash, not after "Esci";
- *   - opened from Finder or by build.sh: if the agent is on, it hands over to it and quits; the
- *     first time ever, it turns the agent on (the user's default) and hands over; if the user
- *     turned it off, it simply runs until "Esci".
- * Only one instance runs: a second one quits (the login agent first waits a few seconds for an
- * instance that is handing over to it).
+ * How it starts (2026-11-30, docs/SERVER_SCHEDULE.md):
+ *   - as its classic LaunchAgent (agent.m, ~/Library/LaunchAgents): at login when "Avvia al login"
+ *     is on, at the start times of the menu, by `remmaccd start`; restarted by launchd after a
+ *     crash, not after "Esci";
+ *   - opened from Finder or by build.sh: it writes and loads the agent when needed, hands over to
+ *     it and quits; if the agent's server does not appear, it runs the server itself.
+ * Only one instance runs: a second one quits (the agent first waits a few seconds for an instance
+ * that is handing over to it).
  *
  * The menu is rebuilt each time it opens; the icon follows the status (filled while a PC uses the
  * server). Permissions are read when the menu opens: Screen Recording (CGPreflightScreenCaptureAccess)
  * and Accessibility (AXIsProcessTrusted); macOS offers no way to read the audio one.
  */
 #import <Cocoa/Cocoa.h>
-#import <ServiceManagement/ServiceManagement.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -28,7 +27,6 @@
 #include "remmaccd.h"
 #include "audio.h"
 
-#define PREF_LOGIN_CHOSEN @"LoginAgentChosen"     /* the user has set "Avvia al login" once */
 #define PANE_SCREEN @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 #define PANE_AX     @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 #define MAX_MENU_CLIENTS 32
@@ -37,103 +35,24 @@ extern char **environ;
 
 static NSString *const k_name = @"remmacc Server";
 
-static SMAppService *agent_service(void)
+/* Another server of this user is running (the agent or an app opened by hand). */
+static bool other_server(void)
 {
-    return [SMAppService agentServiceWithPlistName:@RD_AGENT_LABEL ".plist"];
+    int pids[4];
+    return rd_server_pids(pids, 4) > 0;
 }
 
-/* `launchctl <verb> gui/<uid>/<agent label>`, its output discarded: the exit status. */
-static int launchctl_agent(const char *verb)
-{
-    char svc[128];
-    pid_t pid;
-    int st = 0, rc;
-    posix_spawn_file_actions_t fa;
-    snprintf(svc, sizeof svc, "gui/%u/%s", getuid(), RD_AGENT_LABEL);
-    const char *argv[] = { "/bin/launchctl", verb, svc, NULL };
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
-    rc = posix_spawn(&pid, argv[0], &fa, NULL, (char *const *)argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
-    if (rc != 0 || waitpid(pid, &st, 0) < 0) return -1;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-}
-
-/* launchd knows the agent: what SMAppService's "enabled" alone does not prove (2026-11-29 09:28). */
-static bool agent_loaded(void) { return launchctl_agent("print") == 0; }
-
-/* The login agent really on: registered with macOS and known to launchd. */
-static bool agent_on(void) { return agent_service().status == SMAppServiceStatusEnabled && agent_loaded(); }
-
-/* Turns the login agent on and checks that launchd has it (RunAtLoad starts it at once). A stale
-   registration (enabled for macOS, unknown to launchd) is made again. why: for the user. */
-static bool agent_turn_on(NSString **why)
-{
-    NSError *err = nil;
-    if (agent_service().status == SMAppServiceStatusEnabled && !agent_loaded()) {
-        rlog("login agent: enabled for macOS but unknown to launchd: registering it again");
-        [agent_service() unregisterAndReturnError:nil];
-    }
-    if (agent_service().status != SMAppServiceStatusEnabled && ![agent_service() registerAndReturnError:&err]) {
-        bool approval = agent_service().status == SMAppServiceStatusRequiresApproval;
-        *why = approval ? @"da approvare in Impostazioni di Sistema > Generali > Elementi login"
-                        : (err.localizedDescription ?: @"macOS non ha accettato la richiesta");
-        rlog("login agent: not registered (%s)", approval ? "to approve in Login Items" : err.localizedDescription.UTF8String ?: "?");
-        return false;
-    }
-    for (int i = 0; i < 30 && !agent_loaded(); i++) usleep(100000);
-    if (!agent_loaded()) {
-        *why = @"registrato, ma launchd non l'ha caricato";
-        rlog("login agent: registered but launchd does not have it after 3 s");
-        return false;
-    }
-    return true;
-}
-
-static NSArray<NSRunningApplication *> *other_instances(void)
-{
-    NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"remmaccd";
-    NSMutableArray *out = [NSMutableArray array];
-    for (NSRunningApplication *a in [NSRunningApplication runningApplicationsWithBundleIdentifier:bid])
-        if (a.processIdentifier != getpid() && kill(a.processIdentifier, 0) == 0) [out addObject:a];
-    return out;
-}
-
-/*
- * The login agent's server really appeared (within 4 s). launchd can keep a job it can no longer
- * spawn: after build.sh replaced the app, kickstart said yes while every spawn failed with EX_CONFIG
- * (2026-11-29 22:46, 68 attempts), and the app, opened by hand, quit with nothing running.
- */
+/* The agent's server appeared (within 4 s) after a kickstart. */
 static bool agent_started(void)
 {
     for (int i = 0; i < 40; i++) {
-        if (other_instances().count) return true;
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];   /* the list updates here */
+        if (other_server()) return true;
+        usleep(100000);
     }
     return false;
 }
 
-/*
- * A job launchd cannot spawn (EX_CONFIG): it still holds the code requirement of the binary it was
- * registered with ("needs LWCR update"). Registered again from this app, a few seconds apart: right
- * after an update the system may still hand the old one over (23:27, while the same steps worked at
- * 23:19, half an hour after the install). True once the agent's server is running.
- */
-static bool agent_reregister(NSString **why)
-{
-    for (int attempt = 1; attempt <= 3; attempt++) {
-        launchctl_agent("bootout");
-        [agent_service() unregisterAndReturnError:nil];
-        for (int i = 0; i < 30 && agent_loaded(); i++) usleep(100000);
-        if (agent_turn_on(why) && agent_started()) {
-            rlog("app opened: login agent registered again (attempt %d), handing over to it", attempt);
-            return true;
-        }
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.0]];
-    }
-    return false;
-}
+static NSString *hhmm(int m) { return [NSString stringWithFormat:@"%02d:%02d", m / 60, m % 60]; }
 
 static void *server_thread(void *arg)
 {
@@ -409,7 +328,7 @@ static bool in_use(const rd_status *st) { return st->session && (st->video || st
     rd_client cl[MAX_MENU_CLIENTS];
     int ncl;
     NSMenuItem *it;
-    SMAppService *svc = agent_service();
+    int times[RD_MAX_START_TIMES], ntimes = rd_start_times(times);
     (void)menu;
     server_get_status(&st);
     [self.menu removeAllItems];
@@ -476,10 +395,41 @@ static bool in_use(const rd_status *st) { return st->session && (st->video || st
 
     [self.menu addItem:[NSMenuItem separatorItem]];
     it = [self add:@"Avvia al login" action:@selector(toggleLogin:)];
-    it.state = svc.status == SMAppServiceStatusEnabled && agent_loaded() ? NSControlStateValueOn : NSControlStateValueOff;
-    if (svc.status == SMAppServiceStatusRequiresApproval) it.title = @"Avvia al login (da approvare in Impostazioni)";
-    else if (svc.status == SMAppServiceStatusEnabled && it.state == NSControlStateValueOff)
-        it.title = @"Avvia al login (non attivo: clic per riattivarlo)";
+    it.state = rd_login_on() ? NSControlStateValueOn : NSControlStateValueOff;
+    {   /* start times: at most RD_MAX_START_TIMES, every day; a running server is left alone */
+        NSMutableArray *list = [NSMutableArray array];
+        NSMenuItem *add;
+        for (int i = 0; i < ntimes; i++) [list addObject:hhmm(times[i])];
+        it = [self add:ntimes ? [NSString stringWithFormat:@"Orari di avvio: %@", [list componentsJoinedByString:@", "]]
+                              : @"Orari di avvio: nessuno" action:NULL];
+        it.enabled = YES;
+        it.submenu = [[NSMenu alloc] initWithTitle:@"Orari di avvio"];
+        it.submenu.autoenablesItems = NO;
+        for (int i = 0; i < ntimes; i++) {
+            NSMenuItem *t = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Ogni giorno alle %@", hhmm(times[i])]
+                                                       action:NULL keyEquivalent:@""];
+            NSMenuItem *rm = [[NSMenuItem alloc] initWithTitle:@"Rimuovi" action:@selector(removeTime:) keyEquivalent:@""];
+            rm.target = self;
+            rm.tag = times[i];
+            t.submenu = [[NSMenu alloc] initWithTitle:hhmm(times[i])];
+            [t.submenu addItem:rm];
+            [it.submenu addItem:t];
+        }
+        if (ntimes) [it.submenu addItem:[NSMenuItem separatorItem]];
+        add = [[NSMenuItem alloc] initWithTitle:@"Aggiungi un orario…" action:@selector(addTime:) keyEquivalent:@""];
+        add.target = self;
+        add.enabled = ntimes < RD_MAX_START_TIMES;
+        if (!add.enabled) add.title = [NSString stringWithFormat:@"Aggiungi un orario… (al massimo %d)", RD_MAX_START_TIMES];
+        [it.submenu addItem:add];
+        add = [[NSMenuItem alloc] initWithTitle:@"Se il server è già acceso, non succede nulla." action:NULL keyEquivalent:@""];
+        add.enabled = NO;
+        [it.submenu addItem:add];
+    }
+    if (!agent_loaded(RD_AGENT_LABEL)) {
+        it = [self add:@"Avvio automatico non attivo in macOS…" action:@selector(openLoginItems:)];
+        it.toolTip = @"launchd non ha caricato l'agente di remmacc Server: controlla Impostazioni di Sistema > "
+                     @"Generali > Elementi login (Consenti in background), poi riapri l'app.";
+    }
     [self add:@"Apri il log" action:@selector(openLog:)];
     [self add:[NSString stringWithFormat:@"Informazioni su %@", k_name] action:@selector(about:)];
     [self.menu addItem:[NSMenuItem separatorItem]];
@@ -551,37 +501,56 @@ static bool in_use(const rd_status *st) { return st->session && (st->video || st
     server_disconnect();
 }
 
+/* Only the agent's file changes (RunAtLoad counts at the next login): the server keeps running. */
 - (void)toggleLogin:(id)s
 {
-    SMAppService *svc = agent_service();
-    NSError *err = nil;
-    NSString *why = nil;
     (void)s;
-    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:PREF_LOGIN_CHOSEN];
-    if (agent_on() || svc.status == SMAppServiceStatusRequiresApproval) {
-        NSAlert *a = [[NSAlert alloc] init];
-        a.messageText = @"Disattivare l'avvio al login?";
-        a.informativeText = self.agent
-            ? @"Il server si chiude adesso e non ripartirà al login. Per riaprirlo: Applicazioni > remmacc Server."
-            : @"Il server non ripartirà al login. Per riaprirlo: Applicazioni > remmacc Server.";
-        [a addButtonWithTitle:@"Disattiva"];
-        [a addButtonWithTitle:@"Annulla"];
-        if ([self runAlert:a] != NSAlertFirstButtonReturn) return;
-        rlog("login agent turned off from the menu");
-        if (![svc unregisterAndReturnError:&err]) rlog("login agent: unregister failed: %s", err.localizedDescription.UTF8String);
-        return;      /* as the agent, launchd ends this process now */
-    }
-    if (!agent_turn_on(&why)) {
-        NSAlert *a = [[NSAlert alloc] init];
-        a.messageText = @"Avvio al login non attivato";
-        a.informativeText = [NSString stringWithFormat:@"%@. Fino ad allora il server resta aperto così.", why];
-        [self runAlert:a];
-        if (agent_service().status == SMAppServiceStatusRequiresApproval) [SMAppService openSystemSettingsLoginItems];
-        return;
-    }
-    (void)err;
-    rlog("login agent turned on from the menu: handing over to it");
-    [NSApp terminate:nil];   /* the agent starts now and takes the port once this instance is gone */
+    rd_set_login(!rd_login_on());
+    rlog("start at login turned %s from the menu", rd_login_on() ? "on" : "off");
+    agent_ensure_loaded();
+}
+
+- (void)addTime:(id)s
+{
+    int times[RD_MAX_START_TIMES], n = rd_start_times(times), m;
+    NSAlert *a = [[NSAlert alloc] init];
+    NSDatePicker *dp = [[NSDatePicker alloc] initWithFrame:NSMakeRect(0, 0, 100, 27)];
+    NSDateComponents *c;
+    (void)s;
+    if (n >= RD_MAX_START_TIMES) return;
+    dp.datePickerStyle = NSDatePickerStyleTextFieldAndStepper;
+    dp.datePickerElements = NSDatePickerElementFlagHourMinute;
+    dp.dateValue = [NSDate date];
+    [dp sizeToFit];
+    a.messageText = @"Nuovo orario di avvio";
+    a.informativeText = @"Ogni giorno a quest'ora il server si avvia, se non è già acceso. Per fermarlo: Esci, "
+                        @"oppure remmaccd stop dal Terminale.";
+    a.accessoryView = dp;
+    [a addButtonWithTitle:@"Aggiungi"];
+    [a addButtonWithTitle:@"Annulla"];
+    if ([self runAlert:a] != NSAlertFirstButtonReturn) return;
+    c = [[NSCalendar currentCalendar] components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:dp.dateValue];
+    m = (int)c.hour * 60 + (int)c.minute;
+    for (int i = 0; i < n; i++) if (times[i] == m) return;      /* already there */
+    times[n++] = m;
+    rd_set_start_times(times, n);
+    rlog("start time %02d:%02d added from the menu", m / 60, m % 60);
+    agent_ensure_loaded();
+}
+
+- (void)removeTime:(NSMenuItem *)s
+{
+    int times[RD_MAX_START_TIMES], n = rd_start_times(times), k = 0;
+    for (int i = 0; i < n; i++) if (times[i] != (int)s.tag) times[k++] = times[i];
+    rd_set_start_times(times, k);
+    rlog("start time %02d:%02d removed from the menu", (int)s.tag / 60, (int)s.tag % 60);
+    agent_ensure_loaded();
+}
+
+- (void)openLoginItems:(id)s
+{
+    (void)s;
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.LoginItems-Settings.extension"]];
 }
 
 - (void)openLog:(id)s
@@ -626,40 +595,25 @@ int app_main(bool agent)
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
-        /* One instance. The login agent waits a little for an instance that is handing over to it. */
-        for (int i = 0; agent && i < 80 && other_instances().count; i++)       /* the list updates on the run loop */
-            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        if (other_instances().count) {
+        /* One instance. The agent waits a little for an instance that is handing over to it. */
+        for (int i = 0; agent && i < 80 && other_server(); i++) usleep(100000);
+        if (other_server()) {
             rlog("%s: already running", agent ? "login agent" : "app");
             return 0;
         }
 
-        /* Opened by hand: hand over to the login agent when it is on (or, the first time ever, turn
-           it on); a stale registration is made again. Otherwise run here. */
+        /* Opened by hand: the agent written and loaded when needed, then the server handed over to
+           it (launchd then restarts it after a crash). If it does not appear, run here. */
         if (!agent) {
-            SMAppService *svc = agent_service();
-            bool chosen = [[NSUserDefaults standardUserDefaults] boolForKey:PREF_LOGIN_CHOSEN];
-            NSString *why = nil;
-            if (agent_on()) {
-                if (launchctl_agent("kickstart") == 0 && agent_started()) {
-                    rlog("app opened: the login agent runs the server");
-                    return 0;
-                }
-                rlog("app opened: the login agent did not start: registering it again");
-                if (agent_reregister(&why)) return 0;
-                rlog("app opened: the login agent still does not start (%s): running here", why ? why.UTF8String : "no server");
-            } else if (!chosen || svc.status == SMAppServiceStatusEnabled) {
-                [[NSUserDefaults standardUserDefaults] setBool:YES forKey:PREF_LOGIN_CHOSEN];
-                if (agent_turn_on(&why) && agent_started()) {
-                    rlog("app opened: login agent on, handing over to it");
-                    return 0;
-                }
-                if (svc.status == SMAppServiceStatusEnabled) {      /* registered, but launchd cannot spawn it */
-                    rlog("app opened: the login agent did not start: registering it again");
-                    if (agent_reregister(&why)) return 0;
-                }
-                rlog("app opened: login agent not on (%s): running here", why ? why.UTF8String : "it did not start");
+            if (agent_loaded(RD_OLD_AGENT_LABEL)) {          /* the SMAppService agent of 2026-11-29 */
+                agent_ctl("bootout", RD_OLD_AGENT_LABEL);
+                rlog("app opened: the old login agent (%s) taken out of launchd", RD_OLD_AGENT_LABEL);
             }
+            if (agent_ensure_loaded() && agent_ctl("kickstart", RD_AGENT_LABEL) == 0 && agent_started()) {
+                rlog("app opened: the agent runs the server");
+                return 0;
+            }
+            rlog("app opened: the agent's server did not appear: running here");
         }
 
         /* SIGTERM (build.sh before an update, launchd when the agent is turned off) is a clean exit:

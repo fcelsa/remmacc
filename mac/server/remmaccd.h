@@ -7,14 +7,37 @@
 #include "rmcp.h"
 
 #define RD_LABEL "it.remmacc.remmaccd"          /* keychain service (and the launchd label until 2026-11-29) */
-/* The login agent's launchd label (agent.plist, Contents/Library/LaunchAgents/<label>.plist). A new
-   one: macOS kept reporting the old label "enabled" after its file in ~/Library/LaunchAgents was
-   gone, while launchd no longer knew it (2026-11-29 09:28). */
-#define RD_AGENT_LABEL "it.remmacc.server"
 #define RD_PAIRING_SECONDS 600
 
 /* main.m */
 void rlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/*
+ * agent.m (2026-11-30, docs/SERVER_SCHEDULE.md): two classic LaunchAgents in ~/Library/LaunchAgents,
+ * written by the app or by `remmaccd`, never by hand. The SMAppService agent (RD_OLD_AGENT_LABEL)
+ * is gone: launchd pinned it to the binary it was registered with, and every rebuild left it
+ * unable to spawn (EX_CONFIG, "needs LWCR update").
+ *   - RD_AGENT_LABEL: the server; RunAtLoad = "Avvia al login"; restarted after a crash only.
+ *   - RD_START_LABEL: only with start times: at each of them `launchctl kickstart` of the server,
+ *     which leaves a server already running as it is.
+ */
+#define RD_AGENT_LABEL "it.remmacc.server.agent"
+#define RD_START_LABEL "it.remmacc.server.start"
+#define RD_OLD_AGENT_LABEL "it.remmacc.server"
+#define RD_MAX_START_TIMES 4
+
+bool rd_login_on(void);                          /* "Avvia al login" (on by default) */
+void rd_set_login(bool on);
+int  rd_start_times(int out[RD_MAX_START_TIMES]); /* minutes after midnight, sorted */
+void rd_set_start_times(const int *mins, int n); /* duplicates dropped, at most RD_MAX_START_TIMES */
+bool agent_write(void);        /* both agents from the settings; the start agent reloaded if it changed */
+bool agent_ensure_loaded(void);/* agent_write, then the server agent loaded into launchd */
+bool agent_loaded(const char *label);
+int  agent_ctl(const char *verb, const char *label);   /* `launchctl <verb> gui/<uid>/<label>`: its status */
+void agent_remove_all(void);   /* both agents out of launchd and deleted; the old one booted out */
+/* The running servers of this user (the app or the agent, never a `remmaccd <command>`), this
+   process excluded. */
+int  rd_server_pids(int *out, int max);
 
 /* store.m: login keychain, generic passwords of service RD_LABEL */
 bool store_server_key(uint8_t priv[32], bool create);           /* loads it; creates it only if there is none */

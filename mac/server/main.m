@@ -2,18 +2,22 @@
  * remmacc Server (remmaccd): the remmacc server on the Mac, an app of the menu bar (docs/SERVER_APP.md).
  *
  * Installed by build.sh as "/Applications/remmacc Server.app". Started without arguments (Finder,
- * `open`) or by its login agent (`--agent`, see agent.plist), it is the menu bar app (app.m) with
- * the server inside. From a Terminal, through the `remmaccd` script that build.sh leaves in
- * mac/server, a few commands:
+ * `open`) or by its LaunchAgent (`--agent`, agent.m), it is the menu bar app (app.m) with the
+ * server inside. From a Terminal, also over SSH, through the `remmaccd` script that build.sh
+ * leaves in mac/server and in ~/.local/bin:
  *
- *   remmaccd selftest     crypto and codec known-answer tests (RFC 7748, Noise vector, rmcp)
+ *   remmaccd start        starts the server through launchd (in the user's graphical session)
+ *   remmaccd stop         stops it (a clean exit: launchd does not restart it)
+ *   remmaccd restart
+ *   remmaccd status       server, agent, start at login, start times, port, key, paired clients
  *   remmaccd pair         prints a one-time pairing string (valid 10 minutes); also in the menu
- *   remmaccd status       login agent, port, server key fingerprint, paired clients
  *   remmaccd forget       removes every paired client (and restarts the server)
- *   remmaccd unregister   removes the login agent (uninstall.sh uses it)
+ *   remmaccd selftest     crypto and codec known-answer tests (RFC 7748, Noise vector, rmcp)
+ *   remmaccd unregister   removes the agents (uninstall.sh uses it)
  */
 #import <Foundation/Foundation.h>
 #import <ServiceManagement/ServiceManagement.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <stdarg.h>
@@ -86,54 +90,83 @@ static int cmd_pair(void)
     return 0;
 }
 
-static int run_tool(const char *const argv[])
+static bool port_open(void);
+
+/* ---------- start / stop / restart (2026-11-30): through launchd, never the server here ----------
+ * The server needs the user's graphical session (screen capture, input, the menu bar), so these
+ * commands only ask launchd to act on the agent in that session (gui/<uid>). They work over SSH
+ * for the same user while that user is logged in at the Mac. */
+
+static bool wait_servers(bool running, int seconds)
 {
-    pid_t pid;
-    int st = 0;
-    if (posix_spawn(&pid, argv[0], NULL, NULL, (char *const *)argv, environ) != 0) return -1;
-    if (waitpid(pid, &st, 0) < 0) return -1;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    int pids[8];
+    for (int i = 0; i < seconds * 10; i++) {
+        if ((rd_server_pids(pids, 8) > 0) == running) return true;
+        usleep(100000);
+    }
+    return false;
 }
 
-static const char *agent_state(void)
+static int cmd_start(void)
 {
-    SMAppService *s = [SMAppService agentServiceWithPlistName:@RD_AGENT_LABEL ".plist"];
-    switch (s.status) {
-    case SMAppServiceStatusEnabled: return "enabled (starts at login, restarted after a crash)";
-    case SMAppServiceStatusRequiresApproval: return "waiting for approval (System Settings > General > Login Items)";
-    case SMAppServiceStatusNotRegistered: return "off";
-    default: return "not found (run remmaccd from the app in /Applications)";
+    @autoreleasepool {
+        int pids[8], n = rd_server_pids(pids, 8);
+        if (n > 0) { printf("Already running (pid %d)\n", pids[0]); return 0; }
+        if (!agent_ensure_loaded()) {
+            fprintf(stderr, "remmaccd: launchd did not load the agent: is %s logged in at the Mac (not only over SSH)? "
+                            "Is remmacc Server allowed in System Settings > General > Login Items?\n", getlogin() ?: "this user");
+            return 1;
+        }
+        if (agent_ctl("kickstart", RD_AGENT_LABEL) != 0 || !wait_servers(true, 10)) {
+            fprintf(stderr, "remmaccd: the server did not start: see ~/Library/Logs/remmaccd.log\n");
+            return 1;
+        }
+        for (int i = 0; i < 100 && !port_open(); i++) usleep(100000);
+        n = rd_server_pids(pids, 8);
+        printf("Started (pid %d), port %d %s\n", n ? pids[0] : 0, RMCP_PORT, port_open() ? "listening" : "not listening yet");
+        return 0;
     }
+}
+
+/* SIGTERM is a clean exit for the server (status 0): launchd does not restart it. */
+static int cmd_stop(void)
+{
+    int pids[8], n = rd_server_pids(pids, 8);
+    if (n == 0) { printf("Not running\n"); return 0; }
+    for (int i = 0; i < n; i++) kill(pids[i], SIGTERM);
+    if (!wait_servers(false, 10)) {
+        fprintf(stderr, "remmaccd: the server is still running after 10 s\n");
+        return 1;
+    }
+    printf("Stopped. It starts again at the next start time, at login (if on), or with remmaccd start.\n");
+    return 0;
+}
+
+static int cmd_restart(void)
+{
+    int r = cmd_stop();
+    return r ? r : cmd_start();
 }
 
 /* The server keeps the paired clients in memory: it is restarted so that they are gone at once. */
 static int cmd_forget(void)
 {
-    @autoreleasepool {
-        NSString *svc = [NSString stringWithFormat:@"gui/%u/%s", getuid(), RD_AGENT_LABEL];
-        const char *argv[] = { "/bin/launchctl", "kickstart", "-k", svc.UTF8String, NULL };
-        int n = store_client_forget_all();
-        printf("%d paired client(s) removed\n", n);
-        printf(run_tool(argv) == 0 ? "Server restarted: they can no longer connect.\n"
-                                   : "The login agent is not running: if the app is open, quit it and open it again.\n");
-        return 0;
-    }
+    int pids[8], n = store_client_forget_all();
+    printf("%d paired client(s) removed\n", n);
+    if (rd_server_pids(pids, 8) == 0) return 0;
+    if (cmd_restart() == 0) printf("Server restarted: they can no longer connect.\n");
+    return 0;
 }
 
+/* uninstall.sh: both agents out of launchd and deleted, the old SMAppService one turned off. */
 static int cmd_unregister(void)
 {
     @autoreleasepool {
-        NSError *err = nil;
-        SMAppService *s = [SMAppService agentServiceWithPlistName:@RD_AGENT_LABEL ".plist"];
-        if (s.status == SMAppServiceStatusNotRegistered || s.status == SMAppServiceStatusNotFound) {
-            printf("Login agent: already off\n");
-            return 0;
-        }
-        if (![s unregisterAndReturnError:&err]) {
-            fprintf(stderr, "remmaccd: cannot remove the login agent: %s\n", err.localizedDescription.UTF8String);
-            return 1;
-        }
-        printf("Login agent removed\n");
+        SMAppService *s = [SMAppService agentServiceWithPlistName:@RD_OLD_AGENT_LABEL ".plist"];
+        agent_remove_all();
+        if (s.status == SMAppServiceStatusEnabled || s.status == SMAppServiceStatusRequiresApproval)
+            [s unregisterAndReturnError:nil];
+        printf("Agents removed: the server no longer starts by itself\n");
         return 0;
     }
 }
@@ -156,9 +189,16 @@ static int cmd_status(void)
 {
     @autoreleasepool {
         char fp[24];
+        int pids[8], n = rd_server_pids(pids, 8), times[RD_MAX_START_TIMES], nt = rd_start_times(times);
         rd_fingerprint(fp);
         printf("App:             %s\n", [NSBundle mainBundle].bundlePath.UTF8String);
-        printf("Login agent:     %s\n", agent_state());
+        if (n) printf("Server:          running (pid %d)\n", pids[0]);
+        else printf("Server:          not running\n");
+        printf("Agent:           %s\n", agent_loaded(RD_AGENT_LABEL) ? "loaded in launchd" : "not loaded (open the app, or remmaccd start)");
+        printf("Start at login:  %s\n", rd_login_on() ? "on" : "off");
+        printf("Start times:     ");
+        for (int i = 0; i < nt; i++) printf("%s%02d:%02d", i ? ", " : "", times[i] / 60, times[i] % 60);
+        printf(nt ? " (every day; a running server is left alone)\n" : "none\n");
         printf("Port %d:       %s\n", RMCP_PORT, port_open() ? "listening" : "not listening");
         printf("Server key:      %s\n", fp);
         printf("Paired clients:  %d\n", store_client_count());
@@ -173,6 +213,9 @@ int main(int argc, const char **argv)
     if (!strcmp(cmd, "selftest")) return cmd_selftest();
     if (!strcmp(cmd, "pair")) return cmd_pair();
     if (!strcmp(cmd, "status")) return cmd_status();
+    if (!strcmp(cmd, "start")) return cmd_start();
+    if (!strcmp(cmd, "stop")) return cmd_stop();
+    if (!strcmp(cmd, "restart")) return cmd_restart();
     if (!strcmp(cmd, "forget")) return cmd_forget();
     if (!strcmp(cmd, "unregister")) return cmd_unregister();
     if (!strcmp(cmd, "install") || !strcmp(cmd, "uninstall")) {
@@ -187,6 +230,6 @@ int main(int argc, const char **argv)
         }
         return app_main(!strcmp(cmd, "--agent"));
     }
-    fprintf(stderr, "usage: remmaccd selftest | pair | status | forget | unregister\n");
+    fprintf(stderr, "usage: remmaccd start | stop | restart | status | pair | forget | selftest | unregister\n");
     return 2;
 }

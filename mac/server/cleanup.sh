@@ -29,7 +29,7 @@ fi
 
 BID="remmaccd"                                    # the bundle identifier and signing identifier
 KC_SERVICE="it.remmacc.remmaccd"                  # keychain service
-LABELS="it.remmacc.remmaccd it.remmacc.server"    # launchd labels, old and new
+LABELS="it.remmacc.remmaccd it.remmacc.server it.remmacc.server.agent it.remmacc.server.start"    # launchd labels, old and new
 OLD_DIR="${REMMACC_OLD_DIR:-$HOME/remmacc}"
 LOG="$HOME/Library/Logs/remmaccd.log"
 UIDN="$(id -u)"

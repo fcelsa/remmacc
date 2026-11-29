@@ -231,7 +231,8 @@ mac/server/       remmaccd, the server (1a pairing and Noise handshake; 1b video
                   files.c file transfer in the user's space; app.m the menu bar app, main.m the Terminal commands,
                   AppIcon.icns (made once by mkicon.sh); build.sh builds, signs and installs "remmacc Server.app" in /Applications;
                   cleanup.sh lists, then removes, every trace of the server on the Mac;
-                  Info.plist, agent.plist (login agent inside the app), uninstall.sh [--purge])
+                  agent.m its LaunchAgents in ~/Library/LaunchAgents (start at login, start times);
+                  Info.plist, uninstall.sh [--purge])
 shared/           C shared by client and server: noise.c (Noise_XXpsk3_25519_AESGCM_SHA256), rmcp.c (messages)
   src/noise_cng.c   Noise crypto backend on Windows (CNG: X25519, AES-GCM, SHA-256)
   src/srv_link.c    client side of the server: pairing, pinned key, verified handshake, encrypted records

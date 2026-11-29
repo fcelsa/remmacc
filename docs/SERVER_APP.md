@@ -78,6 +78,7 @@ The server stops being a bare binary started by a file in `~/Library/LaunchAgent
   - `build.sh` gives every build its own `CFBundleVersion` (date and time; the About box shows it), so a rebuilt app is an update for the system;
   - the app registers the agent again up to three times, 2 s apart, before running the server itself; `build.sh` waits up to 45 s for the start line.
   - Not verifiable on Windows: to be confirmed by the next rebuild (the log must say "started (login agent)").
+  - **It was not enough** (23:45, the bundle version changed and three re-registrations: still `needs LWCR update`). The user chose to go back to a **classic LaunchAgent** (2026-11-30): see SERVER_SCHEDULE.md. The SMAppService agent, the plist in the bundle and the re-registration code are gone.
 - **The log.** The app opens `~/Library/Logs/remmaccd.log` itself, because launchd paths inside a bundle cannot name the home folder.
 - **The server's part** (`server.c`):
   - a status for the menu, updated by the session, the video, the input, the clipboard, the audio thread and the file transfers;

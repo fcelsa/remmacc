@@ -1,7 +1,7 @@
 #!/bin/sh
 # Removes remmacc Server from this Mac. It works even if the app is missing or broken.
 #
-#   sh uninstall.sh           stops the server, removes its login agent and the app; the keychain
+#   sh uninstall.sh           stops the server, removes its LaunchAgents, its command and the app; the keychain
 #                             items (server key, paired clients) and the log stay, so a reinstall
 #                             keeps the pairing
 #   sh uninstall.sh --purge   also deletes the keychain items of service it.remmacc.remmaccd, the
@@ -12,7 +12,8 @@
 # recognisable), this folder.
 # Run it in a Terminal of the Mac's own session: over SSH the login keychain is locked.
 LABEL="it.remmacc.remmaccd"          # keychain service
-AGENT="it.remmacc.server"           # the login agent
+AGENT="it.remmacc.server"           # the SMAppService login agent (2026-11-29)
+AGENTS="it.remmacc.server.agent it.remmacc.server.start"   # the classic LaunchAgents (2026-11-30)
 APP="/Applications/remmacc Server.app"
 EXE="$APP/Contents/MacOS/remmaccd"
 OLD_PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -40,11 +41,16 @@ if [ "$PURGE" = 1 ]; then
     [ "$answer" = "yes" ] || { echo "Nothing done."; exit 1; }
 fi
 
-# 1. The login agent (registered by the app with SMAppService), then the app itself.
+# 1. The agents (the app's own LaunchAgents, and the SMAppService one of before), then the app.
 if [ -x "$EXE" ]; then
     "$EXE" unregister || true
 fi
+for a in $AGENTS; do
+    launchctl bootout "gui/$UIDN/$a" 2>/dev/null && echo "agent $a stopped" || true
+    rm -f "$HOME/Library/LaunchAgents/$a.plist"
+done
 launchctl bootout "gui/$UIDN/$AGENT" 2>/dev/null && echo "server stopped" || true
+rm -f "$HOME/.local/bin/remmaccd"
 launchctl bootout "gui/$UIDN/$LABEL" 2>/dev/null || true          # the label used before the app
 pkill -TERM -x -u "$UIDN" remmaccd 2>/dev/null || true
 # The LaunchAgent of the bare binary used before the app (build.sh removes it too).
@@ -78,8 +84,10 @@ if [ "$PURGE" = 1 ]; then
         echo "WARNING: some items are still there (a refused prompt?). Delete them in Keychain Access:"
         echo "  search \"$LABEL\", select the items, Delete."
     fi
-    # 3. The log (the permissions were reset above, while the app was still there).
+    # 3. The log and the settings (start at login, start times); the permissions were reset above,
+    # while the app was still there.
     rm -f "$LOG" && echo "removed $LOG"
+    defaults delete remmaccd >/dev/null 2>&1 && echo "removed the app's settings"
 fi
 
 echo
