@@ -130,7 +130,19 @@ for f in "$HOME"/Library/LaunchAgents/it.remmacc.*.plist; do
     [ -f "$f" ] && rm -f "$f" && echo "  removed $f"
 done
 
-# 2. LaunchServices registrations, then the bundles.
+# 2. Permissions given to the identifier remmaccd, service by service and while the app still
+# exists. tccutil looks the identifier up in LaunchServices: once the app is gone it answers
+# "No such bundle identifier" (OSStatus -10814). "tccutil reset All" run after the removal left the
+# user-level entries (System Audio Recording, Desktop) in place (2026-11-29). Entries by path (the
+# old binary's folder, shown as "server") cannot be reset from here, and System Settings may refuse
+# to remove them: see the end.
+for s in ScreenCapture Accessibility PostEvent ListenEvent AudioCapture SystemPolicyDesktopFolder \
+         SystemPolicyDocumentsFolder SystemPolicyDownloadsFolder SystemPolicyRemovableVolumes \
+         SystemPolicyNetworkVolumes SystemPolicyAllFiles AppleEvents; do
+    tccutil reset "$s" "$BID" >/dev/null 2>&1 && echo "  permission $s of $BID reset"
+done
+
+# 3. LaunchServices registrations, then the bundles.
 cat "$TMP/ls" "$TMP/ls.extra" 2>/dev/null | sort -u | while read -r p; do
     "$LSREGISTER" -u "$p" >/dev/null 2>&1 && echo "  LaunchServices: unregistered $p"
 done
@@ -140,10 +152,6 @@ while read -r app; do
         *) echo "  left alone (outside the known places, remove it by hand if it is ours): $app" ;;
     esac
 done < "$TMP/apps"
-
-# 3. Permissions given to the identifier remmaccd. Entries by path (the old binary, shown as
-# "remmaccd" or "server") cannot be reset from here: see the end.
-tccutil reset All "$BID" >/dev/null 2>&1 && echo "  permissions of $BID reset"
 
 # 4. Preferences, old build products, the log.
 defaults delete "$BID" >/dev/null 2>&1 && echo "  preferences of $BID removed"
@@ -163,5 +171,8 @@ echo
 echo "Left to do by hand:"
 echo "  - System Settings > Privacy & Security > Screen & System Audio Recording, and > Accessibility:"
 echo "    select any \"remmaccd\", \"server\" or \"remmacc Server\" entry and remove it with '-'."
+echo "    An entry with a folder icon (\"server\": the old binary's folder) may refuse to go. It is denied"
+echo "    and tied to that path only, so it does not affect the app: leave it. Never reset the whole"
+echo "    service (tccutil reset ScreenCapture without an identifier): every app would lose it, RustDesk too."
 echo "  - System Settings > General > Login Items: turn off any remmacc / remmaccd entry still listed."
 echo "Then run this script again without options: everything above should say none / not loaded."
