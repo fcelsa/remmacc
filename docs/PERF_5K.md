@@ -207,3 +207,26 @@ regressions and remove what becomes dead or obsolete (e.g. the user's choice of 
 **Not done yet** (after the measurements): capture in YUV 4:2:0 and luma-only hashing (CPU);
 a send queue apart from the encoder's thread; a capture size below the points when even
 *Veloce* queues (×0.8 / ×0.67, with hysteresis).
+
+## 10. After the first test of section 9 (2026-12-02 23:03–23:10)
+
+User: big changes clearly react better; clicks and typing still need to be quicker, and **good
+pictures arrive too late**. Full screen should show a display at its real size, not enlarged.
+
+Log: the target stays at the quality's ceiling (2.1–3.7 Mbit/s, one cut to 2.1 for a second, no
+collapse); frames p50 1–10 KB but p90 20–80 KB with peaks of 142 and 219 KB (the per-frame budget
+is ~15 KB: the low-latency encoder follows it on average, not per frame); encode 8–12 ms; ack p50
+~55 ms (base ~30); waiting for room p90 50–240 ms behind the big frames. On the PC input → picture
+p50 150–400 ms: 100–300 ms are not seen by the server's numbers.
+
+Changes:
+- **Measured**: input → first captured change (after a key press, a click or the wheel: the
+  server tells the video which input expects a picture), and ScreenCaptureKit's delivery delay
+  (the frame's display time to its arrival). The log line is written only while frames are sent.
+- **Sharper sooner**: refinements from 150 ms of stillness (was 200), each pass with four budgets
+  (`REFINE_TICKS`: the encoder's clock jumps four ticks, the link is idle then).
+- **A hard size limit per frame** asked of the encoder (`DataRateLimits`: four budgets per tick,
+  and the target over half a second); whether the low-latency encoder accepts it is logged. A
+  dropped frame is encoded again from the same picture (a keyframe again if it was one); if the
+  encoder drops twice in a row, the limit is removed (it would drop the same picture forever).
+- **Client**: full screen shows the display at most 1:1, centred.

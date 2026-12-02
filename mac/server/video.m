@@ -25,12 +25,16 @@
  *     it is cut, below QUEUE_LOW_MS, while the screen moves, it climbs back towards the ceiling.
  *     A still screen changes nothing: no estimate fades while nothing is sent;
  *   - refinement: once the screen is still (STILL_MS) and the user idle (INPUT_QUIET_MS), the last
- *     picture is encoded again, one pass at a time, each within the same budget, until a pass
- *     comes out small (it has converged) or REFINE_PASSES; any new change or input wins over it;
+ *     picture is encoded again, one pass at a time, each with REFINE_TICKS budgets (the link is
+ *     idle then), until a pass comes out small (it has converged) or REFINE_PASSES; any new change
+ *     or input wins over it;
+ *   - a hard size limit per frame is asked of the encoder (DataRateLimits, FRAME_CAP_BUDGETS);
+ *     a frame it drops is sent again from the same picture (a keyframe again if it was one);
  *   - restarts (StartVideo after a resize or a display switch) keep the session's target and base
  *     round trip;
- *   - the log line every 5 s splits each frame's time: waiting for room, encoding, writing, and the
- *     acknowledgement's round trip (p50/p90), with the frame sizes;
+ *   - the log line every 5 s (only while frames are sent) splits each frame's time: how long the Mac
+ *     takes to show a change after a key press or a click, ScreenCaptureKit's delivery delay, waiting
+ *     for room, encoding, writing, and the acknowledgement's round trip (p50/p90), with the sizes;
  *   - cursor (1c): the system cursor is polled on the timer and sent when it changes (input.m).
  * Threads: ScreenCaptureKit and the timer run on one serial queue; VideoToolbox calls back on its
  * own thread; acknowledgements come from the session thread. Shared counters are under `mx`.
@@ -41,6 +45,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -52,9 +57,14 @@
 #define NOMINAL_FPS 30         /* the encoder's clock: the per-frame budget is target / NOMINAL_FPS */
 #define MAX_IN_FLIGHT 3        /* frames sent and not acknowledged, while their bytes fit the BDP */
 #define BDP_MIN_RTT_MS 20.0    /* the bandwidth-delay product is never computed on less */
-#define STILL_MS 200.0
+#define STILL_MS 150.0
 #define INPUT_QUIET_MS 300.0
 #define REFINE_PASSES 12
+#define REFINE_TICKS 4         /* a refinement pass takes this many ticks of the encoder's clock:
+                                  four budgets, since the link is idle then (user, 2026-12-02: good
+                                  pictures came too late) */
+#define FRAME_CAP_BUDGETS 4    /* hard limit asked of the encoder for one frame (DataRateLimits) */
+#define EXPECT_MAX_MS 2000.0   /* an input that changes nothing within this is not measured */
 #define REFINE_FIRST_SHARE 0.5 /* refine after a frame that used at least this share of its budget */
 #define REFINE_STOP_BYTES 2000 /* a pass this small: converged */
 #define QUEUE_HIGH_MS 120.0    /* average queueing delay over a second that cuts the target */
@@ -98,9 +108,13 @@ struct video {
     double _pending_ms;                 /* when the oldest change in it was captured */
     CVPixelBufferRef _last;             /* last picture encoded (for refinement) */
     double _last_change_ms, _last_input_ms;
+    double _expect_ms;                  /* a key press, click or wheel waiting for its first change (0: none) */
     int _refine_pass;
     long _last_bytes;                   /* size of the last encoded frame */
     bool _want_key, _stopped;
+    uint32_t _key_frame;                /* the frame forced to be a keyframe: asked again if it is dropped */
+    bool _key_pending, _limits_logged, _limits_off;
+    int _drops_in_row;                  /* capture queue only */
     pthread_mutex_t _mx;
     int _in_flight;
     long _in_bytes;                     /* encoded, sent and not acknowledged */
@@ -119,7 +133,9 @@ struct video {
     long _st_frames, _st_bytes, _st_skipped, _st_refines;
     double _st_t0, _st_cpu0;
     float _st_wait[ST_MAX], _st_enc[ST_MAX], _st_wr[ST_MAX], _st_rtt[ST_MAX], _st_kb[ST_MAX];
-    int _st_nw, _st_ne, _st_nwr, _st_nr;
+    float _st_react[ST_MAX], _st_cap[ST_MAX];   /* input -> first change; shown on the Mac -> captured */
+    int _st_nw, _st_ne, _st_nwr, _st_nr, _st_nre, _st_nc;
+    long _st_dropped;
     uint8_t *_chunk;
     /* cursor (step 1c): polled on the timer, sent when it changes */
     uint32_t _display;
@@ -159,9 +175,23 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     return true;
 }
 
+/* The target, and a hard limit for one frame: FRAME_CAP_BUDGETS budgets per tick of the encoder's
+   clock, plus the target over half a second. Whether the low-latency encoder honours the limit is
+   logged once per stream (the frame sizes in the log then tell). */
 - (void)applyBitrate
 {
+    static const double half = 0.5;
+    long budget = (long)(_kbps * 1000.0 / 8.0 / NOMINAL_FPS);
+    NSArray *limits = @[ @(budget * FRAME_CAP_BUDGETS), @(1.0 / NOMINAL_FPS), @((long)(_kbps * 1000.0 / 8.0 * half)), @(half) ];
+    OSStatus st;
     VTSessionSetProperty(_vt, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(_kbps * 1000));
+    if (_limits_off) return;
+    st = VTSessionSetProperty(_vt, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+    if (!_limits_logged) {
+        _limits_logged = true;
+        rlog("video: frame size limit %ld KB %s (OSStatus %d)", budget * FRAME_CAP_BUDGETS / 1024,
+             st == noErr ? "accepted" : "not supported by this encoder", (int)st);
+    }
 }
 
 /* Room for one more frame (under _mx): always one; more while the bytes in flight stay under the
@@ -190,8 +220,13 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     return frame;
 }
 
-/* The encoder's clock: one tick per frame, whatever the real gap (see the top of the file). */
-- (CMTime)nextPts { return CMTimeMake(_pts_n++, NOMINAL_FPS); }
+/* The encoder's clock: `ticks` per frame, whatever the real gap (see the top of the file). */
+- (CMTime)nextPts:(int)ticks
+{
+    CMTime t = CMTimeMake(_pts_n, NOMINAL_FPS);
+    _pts_n += ticks;
+    return t;
+}
 
 /* Capture queue: encodes the pending picture if the client has room for it. */
 - (void)pump
@@ -211,14 +246,37 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     frame = [self takeFrame:0];
     key = _want_key;
     _want_key = false;
+    if (key) { _key_frame = frame; _key_pending = true; }
     pthread_mutex_unlock(&_mx);
     if (key) opts = @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES };
     if (_last) CVPixelBufferRelease(_last);
     _last = CVPixelBufferRetain(pb);
     _refine_pass = 0;
-    VTCompressionSessionEncodeFrame(_vt, pb, [self nextPts], kCMTimeInvalid, (__bridge CFDictionaryRef)opts,
+    VTCompressionSessionEncodeFrame(_vt, pb, [self nextPts:1], kCMTimeInvalid, (__bridge CFDictionaryRef)opts,
                                     (void *)(uintptr_t)frame, NULL);
     CVPixelBufferRelease(pb);
+}
+
+/* Capture queue: a frame the encoder dropped (over the size limit?) is not lost: the same picture
+   goes again, a keyframe again if it was one. */
+- (void)requeueDropped:(bool)was_key
+{
+    if (++_drops_in_row >= 2 && !_limits_off) {
+        /* this encoder honours the limit by dropping frames, not by compressing harder: without the
+           limit the same picture would be dropped again and again */
+        _limits_off = true;
+        VTSessionSetProperty(_vt, kVTCompressionPropertyKey_DataRateLimits,
+                             (__bridge CFArrayRef)@[ @(64L << 20), @(1.0) ]);
+        rlog("video: frames dropped at the size limit: limit removed");
+    }
+    pthread_mutex_lock(&_mx);
+    if (!_stopped && !_pending && _last) {
+        _pending = CVPixelBufferRetain(_last);
+        _pending_ms = now_ms();
+    }
+    if (was_key) _want_key = true;
+    pthread_mutex_unlock(&_mx);
+    [self pump];
 }
 
 /* Capture queue (the timer): one more pass on the last picture, if the screen is still, the user
@@ -236,7 +294,8 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     frame = [self takeFrame:RMCP_VF_REFINE];
     _refine_pass++;
     pthread_mutex_unlock(&_mx);
-    VTCompressionSessionEncodeFrame(_vt, _last, [self nextPts], kCMTimeInvalid, NULL, (void *)(uintptr_t)frame, NULL);
+    /* four ticks of the clock: four budgets for a pass, the link being idle (REFINE_TICKS) */
+    VTCompressionSessionEncodeFrame(_vt, _last, [self nextPts:REFINE_TICKS], kCMTimeInvalid, NULL, (void *)(uintptr_t)frame, NULL);
 }
 
 /* Annex B: 00 00 00 01 before every NAL unit; parameter sets in front of a keyframe. */
@@ -288,6 +347,7 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     size_t n = 0;
     bool key = true;
     uint8_t fl;
+    bool requeue = false, was_key = false;
     if (status == noErr && sb && !(flags & kVTEncodeInfo_FrameDropped)) {
         CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false);
         if (att && CFArrayGetCount(att) > 0)
@@ -296,8 +356,13 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     }
     pthread_mutex_lock(&v->_mx);
     fl = v->_flags[frame % SLOTS] | (key ? RMCP_VF_KEY : 0) | (v->_req.codec == RMCP_CODEC_HEVC ? RMCP_VF_HEVC : 0);
-    if (!n) v->_in_flight--;            /* dropped: no acknowledgement will come */
-    else {
+    was_key = v->_key_pending && v->_key_frame == frame;
+    if (was_key) v->_key_pending = false;
+    if (!n) {                           /* dropped: no acknowledgement will come */
+        v->_in_flight--;
+        v->_st_dropped++;
+        requeue = !(v->_flags[frame % SLOTS] & RMCP_VF_REFINE);   /* a new picture must still arrive */
+    } else {
         double t = now_ms();
         v->_last_bytes = (long)n;
         v->_sent_ms[frame % SLOTS] = t;
@@ -329,7 +394,9 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
         pthread_mutex_unlock(&v->_mx);
     }
     free(au);
-    if (!n) dispatch_async(v.queue, ^{ [v pump]; });
+    if (n && v->_drops_in_row) dispatch_async(v.queue, ^{ v->_drops_in_row = 0; });   /* a frame got through */
+    if (requeue) dispatch_async(v.queue, ^{ [v requeueDropped:was_key]; });
+    else if (!n) dispatch_async(v.queue, ^{ [v pump]; });
 }
 
 /* ---------- capture ---------- */
@@ -409,10 +476,24 @@ static uint64_t tile_hash(const uint8_t *base, size_t stride, int x0, int y0, in
         return;
     }
     pthread_mutex_lock(&_mx);
-    if (_pending) CVPixelBufferRelease(_pending);     /* an older waiting picture is simply replaced */
-    else _pending_ms = now_ms();                      /* the wait counts from the oldest change in it */
-    _pending = CVPixelBufferRetain(pb);
-    _last_change_ms = now_ms();
+    {
+        double t = now_ms();
+        NSNumber *shown = info[SCStreamFrameInfoDisplayTime];     /* mach time the Mac showed it */
+        if (_pending) CVPixelBufferRelease(_pending);     /* an older waiting picture is simply replaced */
+        else _pending_ms = t;                             /* the wait counts from the oldest change in it */
+        _pending = CVPixelBufferRetain(pb);
+        _last_change_ms = t;
+        if (_expect_ms > 0) {                             /* the first change after a key press or a click */
+            if (t - _expect_ms <= EXPECT_MAX_MS && _st_nre < ST_MAX) _st_react[_st_nre++] = (float)(t - _expect_ms);
+            _expect_ms = 0;
+        }
+        if ([shown isKindOfClass:[NSNumber class]] && _st_nc < ST_MAX) {
+            static mach_timebase_info_data_t tb;
+            uint64_t now = mach_absolute_time(), at = shown.unsignedLongLongValue;
+            if (!tb.denom) mach_timebase_info(&tb);
+            if (at > 0 && at <= now) _st_cap[_st_nc++] = (float)((double)(now - at) * tb.numer / tb.denom / 1e6);
+        }
+    }
     pthread_mutex_unlock(&_mx);
     [self pump];
 }
@@ -444,26 +525,32 @@ static void pct(float *v, int n, float *p50, float *p90)
     double t = now_ms();
     size_t cn;
     [self refine:t];
+    pthread_mutex_lock(&_mx);
+    if (_expect_ms > 0 && t - _expect_ms > EXPECT_MAX_MS) _expect_ms = 0;   /* that input changed nothing */
+    pthread_mutex_unlock(&_mx);
     cn = cursor_poll(_cursor_msg, 9 + RMCP_MAX_CURSOR * RMCP_MAX_CURSOR * 4, _px_per_pt, _cursor_force);
     _cursor_force = false;
     if (cn) _send(_ctx, _cursor_msg, cn);
     pthread_mutex_lock(&_mx);
     if (t - _st_t0 >= 5000) {
         double s = (t - _st_t0) / 1000.0, cpu = cpu_ms();
-        float kb50, kb90, w50, w90, e50, e90, wr50, wr90, r50, r90;
+        float kb50, kb90, w50, w90, e50, e90, wr50, wr90, r50, r90, re50, re90, c50, c90;
         pct(_st_kb, _st_ne, &kb50, &kb90);
         pct(_st_wait, _st_nw, &w50, &w90);
         pct(_st_enc, _st_ne, &e50, &e90);
         pct(_st_wr, _st_nwr, &wr50, &wr90);
         pct(_st_rtt, _st_nr, &r50, &r90);
-        if (_st_frames || _st_skipped)
-            rlog("video: %.1f fps (%ld refinements, %ld unchanged), %.2f Mbit/s, target %d of %d kbit/s; frame KB %.1f/%.1f; "
-                 "ms p50/p90: wait %.0f/%.0f, encode %.0f/%.0f, write %.0f/%.0f, ack %.0f/%.0f (base %.0f); CPU %.1f%%",
-                 _st_frames / s, _st_refines, _st_skipped, _st_bytes * 8.0 / 1e6 / s, _kbps, _ceiling, kb50, kb90,
-                 w50, w90, e50, e90, wr50, wr90, r50, r90, _base_rtt,
+        pct(_st_react, _st_nre, &re50, &re90);
+        pct(_st_cap, _st_nc, &c50, &c90);
+        if (_st_frames || _st_dropped)      /* a still screen writes nothing */
+            rlog("video: %.1f fps (%ld refinements, %ld unchanged, %ld dropped), %.2f Mbit/s, target %d of %d kbit/s; "
+                 "frame KB %.1f/%.1f; ms p50/p90: input->change %.0f/%.0f (%d), capture %.0f/%.0f, wait %.0f/%.0f, "
+                 "encode %.0f/%.0f, write %.0f/%.0f, ack %.0f/%.0f (base %.0f); CPU %.1f%%",
+                 _st_frames / s, _st_refines, _st_skipped, _st_dropped, _st_bytes * 8.0 / 1e6 / s, _kbps, _ceiling, kb50, kb90,
+                 re50, re90, _st_nre, c50, c90, w50, w90, e50, e90, wr50, wr90, r50, r90, _base_rtt,
                  _st_cpu0 > 0 ? (cpu - _st_cpu0) / (t - _st_t0) * 100.0 : 0.0);
-        _st_frames = _st_bytes = _st_skipped = _st_refines = 0;
-        _st_nw = _st_ne = _st_nwr = _st_nr = 0;
+        _st_frames = _st_bytes = _st_skipped = _st_refines = _st_dropped = 0;
+        _st_nw = _st_ne = _st_nwr = _st_nr = _st_nre = _st_nc = 0;
         _st_t0 = t;
         _st_cpu0 = cpu;
     }
@@ -703,13 +790,14 @@ void video_keyframe(video *vv)
     dispatch_async(v.queue, ^{ [v pump]; });
 }
 
-void video_input(video *vv)
+void video_input(video *vv, bool expect)
 {
     RDVideo *v;
     if (!vv) return;
     v = (__bridge RDVideo *)vv->objc;
     pthread_mutex_lock(&v->_mx);
     v->_last_input_ms = now_ms();          /* refinements wait: the user's next picture comes first */
+    if (expect && v->_expect_ms <= 0) v->_expect_ms = v->_last_input_ms;   /* measured at the first change */
     pthread_mutex_unlock(&v->_mx);
 }
 

@@ -439,6 +439,16 @@ static void compute_dst(void)
         g.dst.h = vh;
         g.dst.w = (int)((long long)pw * vh / ph);
     }
+    if (g.fullscreen) {
+        /* Full screen shows the Mac's display at its real size, never enlarged (user, 2026-12-02: a
+           1920x1200 display on a bigger monitor stays 1920x1200, centred). A display bigger than the
+           monitor is still fitted. */
+        double nw, nh, k;
+        if (shown_native(&nw, &nh) && (k = MIN(nw / g.dst.w, nh / g.dst.h)) < 1.0) {
+            g.dst.w = MAX(1, (int)(g.dst.w * k + 0.5));
+            g.dst.h = MAX(1, (int)(g.dst.h * k + 0.5));
+        }
+    }
     g.dst.x = (vw - g.dst.w) / 2;
     g.dst.y = top + (vh - g.dst.h) / 2;
 }

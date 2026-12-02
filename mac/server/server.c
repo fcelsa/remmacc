@@ -63,6 +63,7 @@ typedef struct conn {
     video *video;
     bool input_ok;                /* Accessibility granted: input is injected (step 1c) */
     long input_ignored;           /* input that arrived without the permission, or while locked */
+    uint8_t last_buttons;         /* pointer buttons last seen: a change is a click (video_input) */
     /* 1d: the session monitor tells the client when the session state or the displays change */
     pthread_t mon;
     bool mon_running;
@@ -620,7 +621,10 @@ static void session(conn *c, const uint8_t *hello, size_t hn)
                 rlog("%s: invalid input message (type %u): closing", c->peer, m[0]);
                 break;
             }
-            if (c->video) video_input(c->video);
+            if (c->video)                    /* a key press, a click or the wheel: a picture is expected */
+                video_input(c->video, (m[0] == RMCP_KEY && down) || m[0] == RMCP_WHEEL ||
+                                      (m[0] == RMCP_POINTER && p.buttons != c->last_buttons));
+            if (m[0] == RMCP_POINTER) c->last_buttons = p.buttons;
             if (!c->video || !c->input_ok || atomic_load(&c->state) != RMCP_SESSION_ACTIVE) {
                 c->input_ignored++;          /* only while the client sees the screen, with the permission, unlocked */
             } else if (m[0] == RMCP_POINTER) {

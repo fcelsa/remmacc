@@ -54,6 +54,7 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
   - **Turning it off.** ⋯ *Usa il server remmacc (immagine e input)* turns it off. *Dimentica il server remmacc* removes the pairing.
 
 **Interface.** There is no Windows menu, toolbar or status bar: everything is drawn in Direct3D in the same dark style (`canvas.c`), as layers over the remote picture.
+- **Full screen at the real size** (2026-12-02): the Mac's display is shown at most 1:1, centred, never enlarged (a 1920x1200 display on a 2560x1440 monitor stays 1920x1200); a display bigger than the monitor is fitted.
 - **The bar.** In a window it is docked at the top, above the picture. In full screen the same full-width bar slides down from the top edge (below).
   - Left: a dot for the connection quality, then the host, updates/s and Mbit/s ("· area pointer" in focus mode), messages (connecting, connected again…) for 5 s, or the name of the hovered button.
     - The dot comes from flow control: **green** while the pacing interval stays within 1.5× the frame time at the chosen fps, **amber** up to 4× ("rete lenta"), **red** above that or while reconnecting ("rete molto lenta"). Auto or a stronger reduction usually brings it back to green.
