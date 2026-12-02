@@ -13,8 +13,9 @@ typedef bool (*video_send_fn)(void *ctx, const uint8_t *msg, size_t n);
 video *video_start(const rmcp_start *req, video_send_fn send, void *ctx, uint8_t *bye_reason, char *err, size_t errlen);
 void video_ack(video *v, uint32_t frame, uint32_t decode_us);
 void video_keyframe(video *v);
+void video_input(video *v);     /* the client sent input: refinements wait (INPUT_QUIET_MS) */
 void video_stop(video *v);
-/* A new client session: the rate estimates of the previous one do not apply. */
+/* A new client session: the target and base round trip of the previous one do not apply. */
 void video_session_begin(void);
 
 #endif

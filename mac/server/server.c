@@ -620,6 +620,7 @@ static void session(conn *c, const uint8_t *hello, size_t hn)
                 rlog("%s: invalid input message (type %u): closing", c->peer, m[0]);
                 break;
             }
+            if (c->video) video_input(c->video);
             if (!c->video || !c->input_ok || atomic_load(&c->state) != RMCP_SESSION_ACTIVE) {
                 c->input_ignored++;          /* only while the client sees the screen, with the permission, unlocked */
             } else if (m[0] == RMCP_POINTER) {

@@ -30,7 +30,7 @@ Enable **System Settings → General → Sharing → Screen Sharing** and allow 
 
 ```
 remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality adaptive|thousands|full]
-            [--fps 60|30|20|10] [--no-focus] [--input-first] [--fullscreen] [--no-dialog]
+            [--no-focus] [--input-first] [--fullscreen] [--no-dialog]
 ```
 
 - `--log` writes events and 5-second summaries. It never writes credentials or clipboard content.
@@ -89,7 +89,7 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
 | *Ctrl as ⌘* (bar) | swaps Ctrl and ⌘, so Ctrl+C copies on the Mac |
 | *Capture system keys* (bar) | Win, Alt+Tab, Alt+Esc and Ctrl+Esc go to the Mac |
 | *Wheel speed* (⋯) | 40/120/240/480 points per notch (Apple precise scrolling 0x17) |
-| *Updates per second* (⋯) | 60/30/20/10, default 30; also `--fps` |
+| *Image quality* (⋯, with the server) | *Veloce* / *Bilanciata* (default) / *Migliore*: the bitrate ceiling for the picture (600 / 1000 / 1700 kbit/s per megapixel; 2.2 / 3.7 / 6.3 Mbit/s at 2560x1440). The frame rate is the server's: there is no choice any more (2026-12-02; Screen Sharing keeps 30 at most) |
 | *Pointer first during animations* (⋯) | focus mode, see below; on by default, `--no-focus` turns it off |
 | *What you type first* (⋯, experimental) | input first, see below; off by default, `--input-first` turns it on |
 

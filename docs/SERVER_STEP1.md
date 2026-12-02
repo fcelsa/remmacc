@@ -82,7 +82,7 @@ One TCP connection. After the handshake, every message is a transport record: `u
 | both | Bye | reason |
 
 **Flow control:**
-- At most **2 frames in flight** without an acknowledgement. While the limit is reached, the server encodes nothing; ScreenCaptureKit keeps only the newest picture. This is today's request mode, built in.
+- At most **2 frames in flight** without an acknowledgement. While the limit is reached, the server encodes nothing; ScreenCaptureKit keeps only the newest picture. This is today's request mode, built in. *(Superseded 2026-12-02: up to 3 frames while their bytes fit the bandwidth-delay product, see PERF_5K.md.)*
 - The bitrate target follows the acknowledged throughput (AIMD).
 - When acknowledgements come back late compared with the base RTT, the target drops. That catches a filling queue before it is felt.
 
@@ -205,7 +205,7 @@ One TCP connection. After the handshake, every message is a transport record: `u
 **Mac (`mac/server/video.m`, integrated in `server.c`):**
 - ScreenCaptureKit at the requested size, then VideoToolbox in low-latency mode: H.264 ConstrainedHigh or HEVC Main, no frame reordering, BT.709.
 - 64x64 tile hashes: a captured frame that changes nothing is not encoded.
-- Flow control: at most 2 frames in flight, released by the acks.
+- Flow control: at most 2 frames in flight, released by the acks. *(Superseded 2026-12-02, PERF_5K.md.)*
 - Bitrate by AIMD on the ack delay: the delay is measured against the base RTT (the minimum over a 10 s window). The target is cut by a quarter when the delay exceeds it by more than 80 ms, and grows by a tenth after 3 calm seconds. It starts at 4 Mbit/s and never exceeds the client's ceiling.
 - Refinement: on a still screen after a large frame, the same picture is encoded again sharper.
 - Frame numbers continue across StartVideo, so late acks of the old stream are ignored.

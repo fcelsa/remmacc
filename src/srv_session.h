@@ -21,16 +21,21 @@ enum {                                    /* WPARAM of msg; LPARAM = id */
     SRVS_EV_AUDIO = 8,                    /* srvs_audio_state changed */
 };
 
+/* Image quality (the ⋯ menu): the bitrate ceiling asked of the server for the picture's size. The
+   frame rate is the server's own (it paces by its budget and the link's delay). */
+enum { SRVS_QUALITY_FAST, SRVS_QUALITY_BALANCED, SRVS_QUALITY_BEST, SRVS_QUALITIES };
+int srvs_ceiling_kbps(int w, int h, int quality);
+
 /* video: ask for video at once; false at the lock screen (srvs_resume later). HEVC when Windows can
    decode it, falling back to H.264 by itself (the frames say which codec they are). */
-srv_session *srvs_start(const char *host, ID3D11Device *dev, uint32_t display, int w, int h, int fps, int max_kbps,
+srv_session *srvs_start(const char *host, ID3D11Device *dev, uint32_t display, int w, int h, int quality,
                         bool video, HWND hwnd, UINT msg, uint32_t id);
 void srvs_stop(srv_session *s);                                  /* joins the thread */
 void srvs_resize(srv_session *s, uint32_t display, int w, int h); /* a new StartVideo */
 void srvs_ping(srv_session *s);
 double srvs_rtt_ms(srv_session *s);                             /* last ping round trip (0 = none yet) */
 void srvs_keyframe(srv_session *s);                             /* "Aggiorna schermo" */
-void srvs_set_fps(srv_session *s, int fps);                     /* a new StartVideo with the new rate */
+void srvs_set_quality(srv_session *s, int quality);             /* a new StartVideo at the new ceiling */
 /* The latest picture (see vdec_acquire); call srvs_frame_done once it is drawn. */
 bool srvs_acquire(srv_session *s, ID3D11Texture2D **tex, int *w, int *h, int *tex_w, int *tex_h, bool *full_range);
 void srvs_frame_done(srv_session *s);

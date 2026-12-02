@@ -18,8 +18,7 @@
 #define ID_QUAL_ADAPTIVE   1060
 #define ID_QUAL_THOUSANDS  1061
 #define ID_QUAL_FULL       1062
-#define ID_FPS_FIRST       1100      /* 1100..1103: see k_fps[] in main.c */
-#define ID_FPS_LAST        1103
+#define ID_IMGQ_FIRST      1100      /* 1100..1102: image quality of the server's video (SRVS_QUALITY_*) */
 #define ID_FOCUS_ANIM      1110
 #define ID_INPUT_FIRST     1111      /* while typing, the caret area first */
 #define ID_SLOW_SCALE      1112      /* Auto: smaller picture from the Mac on a slow link */

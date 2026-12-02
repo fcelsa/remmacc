@@ -150,7 +150,7 @@ Sequence in `src/rfb_apple.c` and `src/rfb.c`, byte layouts from §3.
   - The client used to send a new incremental request as soon as each update header arrived, and pushes were armed on top. So the link stayed full of frames that were already stale.
 - **Now** (`src/rfb_flow.c`, own thread):
   - **Requests.** One incremental request is in flight. It is sent once an update has arrived and the pacing interval has passed. RFB servers coalesce the changes, so skipped animation frames are never encoded.
-  - **Interval.** It is the largest of 1/max_fps (menu, default 30), 1.25 × avg_update_bytes / link estimate, and 1.2 × the average decode time, clamped to 16.7 ms–1 s.
+  - **Interval.** It is the largest of 1/30 s (fixed since 2026-12-02; before, a menu choice), 1.25 × avg_update_bytes / link estimate, and 1.2 × the average decode time, clamped to 16.7 ms–1 s.
     - The link estimate is an EWMA of bytes/ms over updates of 16 KB or more.
     - Apple pushes (0x09) are re-armed with this interval when it moves by more than 25%, checked every 500 ms.
   - **Stall guard.** If no update has arrived for 2 s, an incremental request is resent.

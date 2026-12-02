@@ -26,7 +26,8 @@
 #define WM_APP_HOOKKEY (WM_APP + 2)
 #define WM_APP_SRVLINK (WM_APP + 5)  /* lParam: srv_job * with the result of a server check */
 #define WM_APP_SRVS    (WM_APP + 6)  /* remmacc server video: wParam SRVS_EV_*, lParam session id */
-#define SRV_MAX_KBPS   20000         /* bitrate ceiling asked of the server; it adapts below that */
+#define RFB_MAX_FPS    30            /* Screen Sharing (lock screen, fallback): updates per second at most;
+                                        the server's video paces itself (2026-12-02: no fps choice any more) */
 #define APPLE_IDLE_SCALE 0.25        /* Screen Sharing picture while the server sends the video */
 #define TIMER_STATS    1
 #define TIMER_BAR_SHOW 2      /* pointer resting at the top edge */
@@ -123,7 +124,7 @@ static struct app {
     int wheel_points;        /* scroll points per wheel notch */
     int server_scale_pct;    /* Apple server-side scaling, 33..100 */
     int quality;             /* enum rfb_quality */
-    int max_fps;             /* flow control: updates per second at most */
+    int srv_quality;         /* SRVS_QUALITY_*: image quality of the server's video */
     bool focus_anim;         /* pointer area first during full-screen animations */
     bool input_first;        /* caret area first while typing (experimental) */
     kb_state kb;
@@ -190,7 +191,6 @@ static void release_input(void);
 /* Server-side scaling steps (%) and wheel speeds (points per notch). */
 static const int k_scales[] = { 100, 90, 80, 75, 66, 50, 33 };
 static const int k_wheel[] = { 40, 120, 240, 480 };
-static const int k_fps[] = { 60, 30, 20, 10 };
 enum { POP_MAIN = 1, POP_DISPLAYS };
 
 /* ------------------------------------------------------------------ */
@@ -285,8 +285,7 @@ static void settings_load(void)
     if (g.server_scale_pct < 10 || g.server_scale_pct > 100) g.server_scale_pct = 100;
     g.quality = (int)reg_dword(L"Quality", RFB_QUALITY_ADAPTIVE);
     if (g.quality < RFB_QUALITY_ADAPTIVE || g.quality > RFB_QUALITY_FULL) g.quality = RFB_QUALITY_ADAPTIVE;
-    g.max_fps = (int)reg_dword(L"MaxFps", 30);
-    if (g.max_fps < 5 || g.max_fps > 120) g.max_fps = 30;
+    g.srv_quality = (int)MIN(reg_dword(L"ImageQuality", SRVS_QUALITY_BALANCED), (DWORD)(SRVS_QUALITIES - 1));
     g.focus_anim = reg_dword(L"FocusAnim", 1) != 0;
     g.input_first = reg_dword(L"InputFirst", 0) != 0;
     g.scale_auto = reg_dword(L"ScaleAuto", 0) != 0;
@@ -314,7 +313,8 @@ static void settings_save(void)
     reg_set_dword(L"CaptureKeys", g.capture);
     reg_set_dword(L"ServerScale", (DWORD)g.server_scale_pct);
     reg_set_dword(L"Quality", (DWORD)g.quality);
-    reg_set_dword(L"MaxFps", (DWORD)g.max_fps);
+    reg_set_dword(L"ImageQuality", (DWORD)g.srv_quality);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, REG_PATH, L"MaxFps");     /* the old fps choice (until 2026-12-02) */
     reg_set_dword(L"FocusAnim", g.focus_anim);
     reg_set_dword(L"InputFirst", g.input_first);
     reg_set_dword(L"ScaleAuto", g.scale_auto);
@@ -1120,7 +1120,7 @@ static void srv_video_start(void)
     to_utf8(g.host, host, sizeof host);
     srv_video_size(&w, &h);
     g.vid_w = g.vid_h = 0;
-    g.srv = srvs_start(host, render_device(g.rnd), g.disp_shown, w, h, g.max_fps, SRV_MAX_KBPS, video, g.main,
+    g.srv = srvs_start(host, render_device(g.rnd), g.disp_shown, w, h, g.srv_quality, video, g.main,
                        WM_APP_SRVS, ++g.srv_id);
     if (!g.srv) {
         bar_note(L"Server remmacc: avvio non riuscito", BAR_NOTE_MS);
@@ -1322,7 +1322,6 @@ static void pop_build(void)
 {
     static const wchar_t *const scale_l[] = { L"100%", L"90%", L"80%", L"75%", L"66%", L"50%", L"33%" };
     static const wchar_t *const qual_l[] = { L"Adattiva", L"Migliaia di colori", L"Piena" };
-    static const wchar_t *const fps_l[] = { L"60", L"30", L"20", L"10" };
     static const wchar_t *const filt_l[] = { L"Nitido", L"Morbido", L"Pixel" };
     static const wchar_t *const wheel_l[] = { L"Lenta", L"Normale", L"Veloce", L"Molto veloce" };
     static const wchar_t *const send_l[] = { L"Uscita forzata", L"Command+Q", L"Blocca schermo" };
@@ -1365,9 +1364,6 @@ static void pop_build(void)
     }
     for (int i = 0; i < 3; i++) ids[i] = ID_QUAL_ADAPTIVE + i;
     menu_chips(m, L"Qualità colore", ids, qual_l, 3, g.quality, apple_pic);
-    sel = 1;
-    for (int i = 0; i < (int)ARRAY_LEN(k_fps); i++) { ids[i] = ID_FPS_FIRST + i; if (k_fps[i] == g.max_fps) sel = i; }
-    menu_chips(m, L"Aggiornamenti al secondo (massimo)", ids, fps_l, (int)ARRAY_LEN(k_fps), sel, true);
     for (int i = 0; i < 3; i++) ids[i] = ID_FILTER_BICUBIC + i;
     menu_chips(m, L"Ingrandimento dell'immagine", ids, filt_l, 3, g.filter, true);
     sel = 1;
@@ -1408,7 +1404,10 @@ static void pop_build(void)
         if (h[0] && srvlink_paired(h)) {
             static const wchar_t *const audio_l[] = { L"Sul PC", L"Sul PC e sul Mac", L"Spento" };
             static const int audio_ids[] = { ID_AUDIO_PC, ID_AUDIO_BOTH, ID_AUDIO_OFF };
+            static const wchar_t *const imgq_l[] = { L"Veloce", L"Bilanciata", L"Migliore" };
+            static const int imgq_ids[] = { ID_IMGQ_FIRST, ID_IMGQ_FIRST + 1, ID_IMGQ_FIRST + 2 };
             menu_toggle(m, ID_SRV_VIDEO, L"Usa il server remmacc (immagine e input)", NULL, g.srv_video, true);
+            menu_chips(m, L"Qualità dell'immagine (con il server remmacc)", imgq_ids, imgq_l, 3, g.srv_quality, true);
             menu_chips(m, L"Audio del Mac (con il server remmacc)", audio_ids, audio_l, 3,
                        g.audio_mode == RMCP_AUDIO_CLIENT ? 0 : g.audio_mode == RMCP_AUDIO_BOTH ? 1 : 2, true);
             menu_action(m, ID_FILES, L"Trasferimento file…", NULL, g.srv_ok && g.srv_level >= RMCP_LEVEL_STEP3);
@@ -1818,7 +1817,7 @@ static void connect_to(const wchar_t *pass)
     g.auto_factor = 0;      /* auto scaling re-fits once the first layout arrives */
     slow_reset(false);      /* a new connection starts at the plain Auto size */
     cfg.quality = g.quality;
-    cfg.max_fps = g.max_fps;
+    cfg.max_fps = RFB_MAX_FPS;
     cfg.focus_anim = g.focus_anim;
     cfg.input_first = g.input_first;
 
@@ -2348,7 +2347,7 @@ static void update_stats(void)
          * Connection quality from flow control: the pacing interval grows when the link cannot carry
          * the updates. Green up to 1.5x the frame time at the chosen fps, amber up to 4x, red above.
          */
-        double target = 1000.0 / MAX(1, g.max_fps), iv = st.interval_ms > 0 ? st.interval_ms : target;
+        double target = 1000.0 / RFB_MAX_FPS, iv = st.interval_ms > 0 ? st.interval_ms : target;
         int q = g.recon ? 2 : iv <= 1.5 * target ? 0 : iv <= 4.0 * target ? 1 : 2;
         if (video_shown() && !g.recon) {
             /* Screen Sharing is paused: the server's ping (behind its video) tells the link instead */
@@ -2820,16 +2819,15 @@ static void on_command(int id)
     case ID_SWAP_CTRL_CMD: release_input(); g.kb.swap_ctrl_cmd = !g.kb.swap_ctrl_cmd; break;
     case ID_CAPTURE_KEYS: g.capture = !g.capture; break;
     case ID_VIEW_ONLY: release_input(); g.view_only = !g.view_only; break;
-    case ID_FPS_FIRST + 0: case ID_FPS_FIRST + 1: case ID_FPS_FIRST + 2: case ID_FPS_FIRST + 3:
-        g.max_fps = k_fps[id - ID_FPS_FIRST];
+    case ID_IMGQ_FIRST + 0: case ID_IMGQ_FIRST + 1: case ID_IMGQ_FIRST + 2:
+        g.srv_quality = id - ID_IMGQ_FIRST;
         settings_save();
-        if (g.client) rfb_set_flow(g.client, g.max_fps, g.focus_anim, g.input_first);
-        if (g.srv) srvs_set_fps(g.srv, g.max_fps);
+        if (g.srv) srvs_set_quality(g.srv, g.srv_quality);
         break;
     case ID_FOCUS_ANIM:
         g.focus_anim = !g.focus_anim;
         settings_save();
-        if (g.client) rfb_set_flow(g.client, g.max_fps, g.focus_anim, g.input_first);
+        if (g.client) rfb_set_flow(g.client, RFB_MAX_FPS, g.focus_anim, g.input_first);
         break;
     case ID_SLOW_SCALE:
         g.slow_scale = !g.slow_scale;
@@ -2839,7 +2837,7 @@ static void on_command(int id)
     case ID_INPUT_FIRST:
         g.input_first = !g.input_first;
         settings_save();
-        if (g.client) rfb_set_flow(g.client, g.max_fps, g.focus_anim, g.input_first);
+        if (g.client) rfb_set_flow(g.client, RFB_MAX_FPS, g.focus_anim, g.input_first);
         break;
     case ID_QUAL_ADAPTIVE: case ID_QUAL_THOUSANDS: case ID_QUAL_FULL:
         g.quality = id - ID_QUAL_ADAPTIVE;
@@ -3070,9 +3068,6 @@ static bool parse_args(bool *auto_connect)
             const wchar_t *q = argv[++i];
             g.quality = !_wcsicmp(q, L"full") ? RFB_QUALITY_FULL
                       : !_wcsicmp(q, L"thousands") ? RFB_QUALITY_THOUSANDS : RFB_QUALITY_ADAPTIVE;
-        } else if (!wcscmp(a, L"--fps") && i + 1 < argc) {
-            int v = (int)wcstol(argv[++i], NULL, 10);
-            if (v >= 5 && v <= 120) g.max_fps = v;
         } else if (!wcscmp(a, L"--fullscreen")) {
             g.fs_once = true;
         } else if (!wcscmp(a, L"--no-focus")) {

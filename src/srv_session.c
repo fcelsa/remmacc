@@ -12,6 +12,16 @@
 #define STOP_WAIT_MS 500           /* srvs_stop waits this long; a thread still connecting frees itself */
 #define PTR_GAP_MS 16.0            /* pointer moves without a button change: at most one per 16 ms */
 #define LAT_N 256
+/*
+ * Image quality (2026-12-02, docs/PERF_5K.md): the bitrate ceiling sent with StartVideo, in kbit/s
+ * per megapixel of the picture, HEVC (the server adds 30% when it has to use H.264). The server
+ * sizes every frame from it (target / 30 fps) and lowers it only when the link queues. A 1440p
+ * picture: 2.2 / 3.7 / 6.3 Mbit/s.
+ */
+static const double k_kbps_per_mpx[SRVS_QUALITIES] = { 600.0, 1000.0, 1700.0 };
+#define SRV_FPS 60                 /* capture at most this often; the server paces by its budget */
+#define CEILING_MIN 800
+#define CEILING_MAX 20000
 #define CLIP_PACE_MS 25               /* between clipboard chunks: about 640 KB/s at most */
 
 struct srv_session {
@@ -20,7 +30,7 @@ struct srv_session {
     HWND hwnd;
     UINT msg;
     uint32_t id;
-    int fps, max_kbps, codec;
+    int quality, codec;            /* SRVS_QUALITY_*, RMCP_CODEC_* */
     HANDLE thread;
     volatile LONG stop, posted;
     volatile LONG refs;            /* the UI and the thread: the last one frees */
@@ -139,22 +149,31 @@ static void post(srv_session *s, int ev)
     PostMessageW(s->hwnd, s->msg, (WPARAM)ev, (LPARAM)s->id);
 }
 
+int srvs_ceiling_kbps(int w, int h, int quality)
+{
+    double k = k_kbps_per_mpx[MAX(0, MIN(SRVS_QUALITIES - 1, quality))] * (double)MAX(0, w) * MAX(0, h) / 1e6;
+    return (int)MAX(CEILING_MIN, MIN(CEILING_MAX, k));
+}
+
 static bool send_start(srv_session *s, srv_conn *c)
 {
+    static const char *const qn[SRVS_QUALITIES] = { "fast", "balanced", "best" };
     uint8_t m[32];
     rmcp_start st;
     size_t n;
+    int q;
     AcquireSRWLockShared(&s->lock);
     st.display = s->display;
     st.w = (uint16_t)(s->w & ~1);
     st.h = (uint16_t)(s->h & ~1);
-    st.fps = (uint8_t)s->fps;
+    q = s->quality;
     ReleaseSRWLockShared(&s->lock);
+    st.fps = SRV_FPS;
     st.codec = (uint8_t)s->codec;
-    st.max_kbps = (uint32_t)s->max_kbps;
+    st.max_kbps = (uint32_t)srvs_ceiling_kbps(st.w, st.h, q);
     n = rmcp_put_start(m, sizeof m, &st);
-    LOG("srv: StartVideo display %u, %ux%u, %u fps, %s, up to %u kbit/s", st.display, st.w, st.h, st.fps,
-        st.codec == RMCP_CODEC_HEVC ? "HEVC" : "H.264", st.max_kbps);
+    LOG("srv: StartVideo display %u, %ux%u, %s, quality %s: up to %u kbit/s", st.display, st.w, st.h,
+        st.codec == RMCP_CODEC_HEVC ? "HEVC" : "H.264", qn[q], st.max_kbps);
     return n && srvlink_send(c, m, n);
 }
 
@@ -443,7 +462,7 @@ out:
     return 0;
 }
 
-srv_session *srvs_start(const char *host, ID3D11Device *dev, uint32_t display, int w, int h, int fps, int max_kbps,
+srv_session *srvs_start(const char *host, ID3D11Device *dev, uint32_t display, int w, int h, int quality,
                         bool video, HWND hwnd, UINT msg, uint32_t id)
 {
     srv_session *s = calloc(1, sizeof *s);
@@ -457,8 +476,7 @@ srv_session *srvs_start(const char *host, ID3D11Device *dev, uint32_t display, i
     s->display = display;
     s->w = w;
     s->h = h;
-    s->fps = MAX(5, MIN(120, fps));
-    s->max_kbps = MAX(500, max_kbps);
+    s->quality = MAX(0, MIN(SRVS_QUALITIES - 1, quality));
     s->codec = vdec_available(RMCP_CODEC_HEVC) ? RMCP_CODEC_HEVC : RMCP_CODEC_H264;   /* HEVC if Windows has it */
     s->suspended = !video;
     InitializeSRWLock(&s->lock);
@@ -576,17 +594,17 @@ bool srvs_decoder_hw(srv_session *s)
     return hw;
 }
 
-void srvs_set_fps(srv_session *s, int fps)
+void srvs_set_quality(srv_session *s, int quality)
 {
     srv_conn *c;
     if (!s) return;
-    fps = MAX(5, MIN(120, fps));
+    quality = MAX(0, MIN(SRVS_QUALITIES - 1, quality));
     AcquireSRWLockExclusive(&s->lock);
-    if (s->fps == fps) { ReleaseSRWLockExclusive(&s->lock); return; }
-    s->fps = fps;
+    if (s->quality == quality) { ReleaseSRWLockExclusive(&s->lock); return; }
+    s->quality = quality;
     c = s->dec && !s->suspended ? s->conn : NULL;
     ReleaseSRWLockExclusive(&s->lock);
-    if (c) send_start(s, c);
+    if (c) send_start(s, c);       /* a new stream at the new ceiling */
 }
 
 bool srvs_acquire(srv_session *s, ID3D11Texture2D **tex, int *w, int *h, int *tex_w, int *tex_h, bool *full_range)
