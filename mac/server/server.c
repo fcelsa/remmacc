@@ -4,6 +4,8 @@
  * wheel and keys go to input.m when the Accessibility permission is granted (1c); Ping/Pong.
  * Step 3: the clipboard (clip.m) and the system audio (audio.m) when the client asks for them,
  * and file transfer (files.c) on a connection of its own that starts with FILES_HELLO.
+ * UDP (docs/UDP_TRANSPORT.md): the video may go over udp.c's socket on the same port, with keys
+ * from this connection's handshake; the session asks for it (UDP_WANT) and switches (UDP_READY).
  *
  *   - one dual-stack TCP socket on RMCP_PORT; connections only from loopback, private,
  *     link-local, Tailscale (100.64/10) and unique-local IPv6 addresses;
@@ -34,6 +36,7 @@
 #include "clip.h"
 #include "audio.h"
 #include "files.h"
+#include "udp.h"
 
 #define HANDSHAKE_MS 5000
 #define IDLE_MS 30000
@@ -59,7 +62,10 @@ typedef struct conn {
     uint8_t rs[32];               /* the client's static key, once the handshake is done */
     bool pairing;                 /* the handshake used the one-time pairing secret */
     noise_cipher tx, rx;
+    rmcp_udp_keys ukeys;          /* for the UDP channel, from the handshake hash */
+    bool udp_armed;
     pthread_mutex_t send_mx;      /* the session thread and the encoder's thread both send */
+    pthread_mutex_t video_mx;     /* `video` replaced (session thread) vs UDP feedback (udp.c's thread) */
     video *video;
     bool input_ok;                /* Accessibility granted: input is injected (step 1c) */
     long input_ignored;           /* input that arrived without the permission, or while locked */
@@ -370,6 +376,12 @@ static bool allowed(const struct sockaddr_storage *ss, char *text, size_t cap)
     return false;
 }
 
+bool server_addr_allowed(const struct sockaddr_storage *ss)
+{
+    char text[64];
+    return allowed(ss, text, sizeof text);
+}
+
 /* ---------- handshake ---------- */
 
 static bool psk_for(void *ctx, const uint8_t rs[32], uint8_t psk[32])
@@ -409,6 +421,7 @@ static bool handshake(conn *c, uint8_t rs[32])
     if (ok) {
         memcpy(rs, hs.rs, 32);
         ok = noise_split(&hs, &c->tx, &c->rx, hash);
+        if (ok) rmcp_udp_keys_derive(hash, &c->ukeys);
     }
     noise_wipe_hs(&hs);
     if (ok && c->pairing) {
@@ -537,6 +550,27 @@ static void *monitor_thread(void *arg)
 /* ---------- session ---------- */
 
 /* hello: the connection's first message, already read. */
+/* Replaces the session's video (session thread): the old one is stopped once no UDP feedback can
+   reach it any more. */
+static void set_video(conn *c, video *v)
+{
+    video *old;
+    pthread_mutex_lock(&c->video_mx);
+    old = c->video;
+    c->video = v;
+    pthread_mutex_unlock(&c->video_mx);
+    if (old) video_stop(old);
+}
+
+/* udp.c's receive thread: the client's feedback on the frames sent over UDP. */
+static void udp_feedback(void *ctx, const uint8_t *m, size_t n)
+{
+    conn *c = ctx;
+    pthread_mutex_lock(&c->video_mx);
+    if (c->video) video_udp_feedback(c->video, m, n);
+    pthread_mutex_unlock(&c->video_mx);
+}
+
 static void session(conn *c, const uint8_t *hello, size_t hn)
 {
     uint8_t *m = malloc(MBUF);
@@ -592,8 +626,8 @@ static void session(conn *c, const uint8_t *hello, size_t hn)
                 rlog("%s: invalid StartVideo", c->peer);
                 break;
             }
-            if (c->video) video_stop(c->video);
-            c->video = video_start(&st, video_send, c, &reason, err, sizeof err);
+            set_video(c, NULL);
+            set_video(c, video_start(&st, video_send, c, &reason, err, sizeof err));
             ST_SET(g_st.video = c->video != NULL);
             if (!c->video) {
                 rlog("%s: video: %s", c->peer, err);
@@ -609,6 +643,30 @@ static void session(conn *c, const uint8_t *hello, size_t hn)
                     rlog("%s: input %s", c->peer, c->input_ok ? "through the server" : "refused: no Accessibility permission");
                 n = rmcp_put_u8(m, MBUF, RMCP_INPUT_STATE, c->input_ok ? RMCP_INPUT_OK : RMCP_INPUT_NO_PERMISSION);
                 if (!send_msg(c, m, n)) break;
+            }
+            if (udp_active()) video_transport(c->video, true);    /* a restart stays on UDP */
+        } else if (m[0] == RMCP_UDP_WANT) {
+            uint8_t on;
+            if (!rmcp_get_u8(m, n, RMCP_UDP_WANT, &on) || on > 1) break;
+            if (on && !udp_port()) {
+                rlog("%s: the client asked for UDP, not available here: video over TCP", c->peer);
+            } else if (on) {
+                udp_arm(&c->ukeys, udp_feedback, c);
+                c->udp_armed = true;
+                n = rmcp_put_udp_offer(m, MBUF, udp_port());
+                if (!send_msg(c, m, n)) break;
+            } else if (c->udp_armed) {
+                udp_set_active(false);
+                if (c->video) video_transport(c->video, false);
+                rlog("%s: the client gave UDP up: video over TCP", c->peer);
+            }
+        } else if (m[0] == RMCP_UDP_READY && n == 1) {
+            if (c->udp_armed && udp_peer()) {
+                udp_set_active(true);
+                if (c->video) video_transport(c->video, true);
+                rlog("%s: video over UDP", c->peer);
+            } else {
+                rlog("%s: UDP ready, but no verified packet came here: video over TCP", c->peer);
             }
         } else if (m[0] == RMCP_POINTER || m[0] == RMCP_WHEEL || m[0] == RMCP_KEY) {
             rmcp_pointer p = { 0, 0, 0, 0 };
@@ -641,8 +699,7 @@ static void session(conn *c, const uint8_t *hello, size_t hn)
         } else if (m[0] == RMCP_STOP_VIDEO && n == 1) {
             if (c->input_ok) input_release_all();
             if (c->video) {
-                video_stop(c->video);
-                c->video = NULL;
+                set_video(c, NULL);
                 rlog("%s: video stopped by the client (session kept)", c->peer);
             }
             ST_SET(g_st.video = false);
@@ -685,10 +742,11 @@ static void session(conn *c, const uint8_t *hello, size_t hn)
     c->audio = NULL;
     if (c->input_ok) input_release_all();
     if (c->input_ignored) rlog("%s: %ld input message(s) ignored (no video or no permission)", c->peer, c->input_ignored);
-    if (c->video) {
-        video_stop(c->video);
-        c->video = NULL;
+    if (c->udp_armed) {           /* no feedback reaches the video after this */
+        udp_disarm();
+        c->udp_armed = false;
     }
+    set_video(c, NULL);
     ST_SET((g_active = NULL, g_st.session = g_st.video = g_st.input = g_st.audio = g_st.clip = false,
             g_st.client[0] = g_st.peer[0] = 0));
     rlog("%s: session ended", c->peer);
@@ -784,8 +842,10 @@ static void *conn_thread(void *arg)
 out:
     nc_wipe(&c->tx, sizeof c->tx);
     nc_wipe(&c->rx, sizeof c->rx);
+    nc_wipe(&c->ukeys, sizeof c->ukeys);
     close(c->fd);
     pthread_mutex_destroy(&c->send_mx);
+    pthread_mutex_destroy(&c->video_mx);
     free(c);
     return NULL;
 }
@@ -832,6 +892,7 @@ int server_run(void)
     pthread_mutex_unlock(&g_clients_mx);
     rlog("listening on port %d, %d paired client(s) loaded", RMCP_PORT, g_nclients);
     ST_SET((g_st.listening = true, g_st.error[0] = 0));
+    udp_init();
     for (;;) {
         struct sockaddr_storage ss;
         socklen_t sl = sizeof ss;
@@ -863,6 +924,7 @@ int server_run(void)
         if (!c) { atomic_fetch_sub(&g_handshakes, 1); close(cfd); continue; }
         c->fd = cfd;
         pthread_mutex_init(&c->send_mx, NULL);
+        pthread_mutex_init(&c->video_mx, NULL);
         snprintf(c->peer, sizeof c->peer, "%s", text);
         if (pthread_create(&th, NULL, conn_thread, c) != 0) {
             atomic_fetch_sub(&g_handshakes, 1);

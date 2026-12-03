@@ -61,6 +61,16 @@ enum rmcp_type {
     RMCP_AUDIO_STATE = 20,   /* S->C: u8 enum rmcp_audio_state */
     RMCP_AUDIO_DATA = 21,    /* S->C: u32 seq, one raw AAC-LC access unit (48 kHz stereo, no ADTS header) */
     RMCP_FILES_HELLO = 22,   /* C->S: first message of a file-transfer connection (else like HELLO) */
+    /*
+     * The video over UDP (docs/UDP_TRANSPORT.md), only with a server whose ServerInfo.version >=
+     * RMCP_LEVEL_UDP, and only after the client asked (UDP_WANT 1).
+     */
+    RMCP_UDP_WANT = 23,      /* C->S: u8 on. 1: video over UDP wanted; 0: give it up (the client sees no
+                                UDP packets any more): the server goes back to TCP */
+    RMCP_UDP_OFFER = 24,     /* S->C: u16 port: send U_HELLO there (keys and id: rmcp_udp_keys_derive) */
+    RMCP_UDP_READY = 25,     /* C->S: no body: a U_HELLO_ACK came back, both directions work */
+    RMCP_UDP_STATE = 26,     /* S->C: u8 on, u32 frame: from this frame on the video comes over UDP (on),
+                                or over TCP again (off: the frame is a keyframe) */
     /* file-transfer connection, after FILES_HELLO / SERVER_INFO; every request starts with u32 id and
        is answered in order with the same id */
     RMCP_F_ROOTS = 30,       /* C->S: id                      -> F_ROOTS_R: id, u8 n, n x (u8 kind, str name, str path) */
@@ -85,6 +95,83 @@ enum rmcp_type {
 /* ServerInfo.version: what the server understands besides the step-1 messages. */
 #define RMCP_LEVEL_STEP3 2
 #define RMCP_LEVEL_TRASH 3   /* step 4b (2026-11-29): F_TRASH */
+#define RMCP_LEVEL_UDP 4     /* 2026-12-03: UDP_* and the UDP media channel */
+
+/*
+ * ---- UDP media channel (docs/UDP_TRANSPORT.md) ----
+ * Datagram:  u8 type | u64 session id | u64 counter | AES-256-GCM(plaintext) | 16-byte tag.
+ * The 17-byte header is the associated data; the counter is the nonce (4 zero bytes, then the
+ * counter big-endian, as Noise's AESGCM), strictly increasing per direction, never reused, also
+ * for a retransmission. Keys: one per direction, and the session id, from the TCP handshake's hash.
+ * At most RMCP_UDP_MAX bytes: fits Tailscale's MTU of 1280 with IPv6 and UDP headers.
+ */
+#define RMCP_UDP_MAX 1200
+#define RMCP_UDP_HDR 17
+#define RMCP_UDP_MAX_PT (RMCP_UDP_MAX - RMCP_UDP_HDR - NOISE_TAG)
+#define RMCP_REPLAY_WINDOW 2048
+enum rmcp_udp_type {
+    RMCP_U_HELLO = 1,        /* C->S: u32 seq. Repeated until answered */
+    RMCP_U_HELLO_ACK = 2,    /* S->C: the U_HELLO's u32 seq */
+    RMCP_U_VIDEO = 3,        /* S->C: rmcp_uvideo header + one fragment of an encoded frame */
+    RMCP_U_FEEDBACK = 4,     /* C->S: rmcp_ufeedback */
+    RMCP_U_PING = 5,         /* S->C: no body; keeps the path known alive on a still screen */
+};
+typedef struct rmcp_udp_keys {
+    uint8_t c2s[32], s2c[32];
+    uint64_t id;
+} rmcp_udp_keys;
+void rmcp_udp_keys_derive(const uint8_t handshake_hash[32], rmcp_udp_keys *k);
+/* Sealed datagram into out (RMCP_UDP_MAX bytes); its length, 0 if pt is too long. */
+size_t rmcp_udp_seal(const uint8_t key[32], uint8_t type, uint64_t id, uint64_t counter, const uint8_t *pt, size_t len,
+                     uint8_t *out);
+/* The header, before any decryption; false if the datagram cannot be one of ours. */
+bool rmcp_udp_peek(const uint8_t *d, size_t n, uint8_t *type, uint64_t *id, uint64_t *counter);
+/* pt gets n - RMCP_UDP_HDR - NOISE_TAG bytes; false if the tag does not verify. */
+bool rmcp_udp_open(const uint8_t key[32], const uint8_t *d, size_t n, uint8_t *pt, size_t *len);
+/* Replay window (RFC 6479 style): check before decrypting, accept only after the tag verified. */
+typedef struct rmcp_replay {
+    bool any;
+    uint64_t top;                               /* highest counter accepted */
+    uint64_t bits[RMCP_REPLAY_WINDOW / 64];     /* bit i: counter top - i seen */
+} rmcp_replay;
+bool rmcp_replay_check(const rmcp_replay *w, uint64_t counter);
+void rmcp_replay_accept(rmcp_replay *w, uint64_t counter);
+
+/* U_VIDEO: frame u32, prev u32, flags u8, w u16, h u16, total u32, index u16, count u16, fragment. */
+#define RMCP_U_VIDEO_HDR 21
+#define RMCP_U_FRAG (RMCP_UDP_MAX_PT - RMCP_U_VIDEO_HDR)    /* bytes of a frame per datagram */
+#define RMCP_U_NO_PREV 0xFFFFFFFFu                       /* the first frame of a stream (a keyframe) */
+typedef struct rmcp_uvideo {
+    uint32_t frame;
+    uint32_t prev;           /* the frame sent before this one (either transport), or RMCP_U_NO_PREV */
+    uint8_t flags;           /* RMCP_VF_* */
+    uint16_t w, h;
+    uint32_t total;          /* frame size; count = ceil(total / RMCP_U_FRAG) */
+    uint16_t index, count;
+} rmcp_uvideo;
+size_t rmcp_put_uvideo_hdr(uint8_t *out, size_t cap, const rmcp_uvideo *v);   /* the caller appends the fragment */
+/* Validates the header against the fragment: index < count, count and the fragment's length as total implies. */
+bool rmcp_get_uvideo(const uint8_t *m, size_t n, rmcp_uvideo *v, const uint8_t **frag, size_t *frag_len);
+static inline uint16_t rmcp_uvideo_count(uint32_t total) { return (uint16_t)((total + RMCP_U_FRAG - 1) / RMCP_U_FRAG); }
+
+/* U_FEEDBACK: u8 flags, u32 done, u32 decode_us, u8 n, n x (u32 frame, u16 first, u16 count). */
+#define RMCP_FB_DONE 1        /* done is meaningful: every frame up to it is handled (shown or skipped) */
+#define RMCP_FB_DECODED 2     /* done was decoded now (decode_us applies): its round trip may be measured */
+#define RMCP_FB_MAX_RANGES 32
+#define RMCP_FB_ALL 0xFFFFu   /* count: the whole frame (none of it arrived: its size is not known) */
+typedef struct rmcp_ufeedback {
+    uint8_t flags;
+    uint32_t done, decode_us;
+    int n;
+    struct { uint32_t frame; uint16_t first, count; } r[RMCP_FB_MAX_RANGES];   /* missing fragments */
+} rmcp_ufeedback;
+size_t rmcp_put_ufeedback(uint8_t *out, size_t cap, const rmcp_ufeedback *f);
+bool rmcp_get_ufeedback(const uint8_t *m, size_t n, rmcp_ufeedback *f);
+/* TCP messages of the channel */
+size_t rmcp_put_udp_offer(uint8_t *out, size_t cap, uint16_t port);
+bool rmcp_get_udp_offer(const uint8_t *m, size_t n, uint16_t *port);
+size_t rmcp_put_udp_state(uint8_t *out, size_t cap, bool on, uint32_t frame);
+bool rmcp_get_udp_state(const uint8_t *m, size_t n, bool *on, uint32_t *frame);
 
 /* ---- clipboard (step 3) ---- */
 enum rmcp_clip_kind { RMCP_CLIP_TEXT = 1, RMCP_CLIP_RTF = 2, RMCP_CLIP_HTML = 3, RMCP_CLIP_PNG = 4 };

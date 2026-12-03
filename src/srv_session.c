@@ -23,6 +23,17 @@ static const double k_kbps_per_mpx[SRVS_QUALITIES] = { 600.0, 1000.0, 1700.0 };
 #define CEILING_MIN 800
 #define CEILING_MAX 20000
 #define CLIP_PACE_MS 25               /* between clipboard chunks: about 640 KB/s at most */
+/* UDP (docs/UDP_TRANSPORT.md) */
+#define UDP_SLOTS 8                   /* frames being reassembled at once */
+#define HELLO_EVERY_MS 200.0
+#define HELLO_GIVE_UP_MS 3000.0       /* no answer: UDP does not pass, the video stays on TCP */
+#define FEEDBACK_EVERY_MS 200.0       /* acknowledgement repeated: the server sees the path alive */
+#define UDP_SILENT_MS 2500.0          /* nothing from the server for this long: back to TCP */
+#define TAIL_WAIT_MS 30.0             /* a frame's fragments stopped this long ago: its tail is lost */
+#define NACK_MIN_MS 40.0              /* the same frame is asked for again after max(this, 1.2 round trips) */
+#define NACK_MAX_MS 250.0
+#define BLOCKED_MIN_MS 400.0          /* a frame incomplete for max(this, 3 round trips): a keyframe is asked for */
+#define KEY_WAIT_MS 3000.0            /* and asked for again only after this */
 
 struct srv_session {
     char host[256];
@@ -80,6 +91,19 @@ struct srv_session {
     uint8_t cout_kinds;
     bool csending;                 /* the send thread runs */
     uint32_t cout_seq;
+    /* decoding, from the session thread (TCP) and the UDP thread: under dec_cs */
+    CRITICAL_SECTION dec_cs;
+    bool have_last;
+    uint32_t last_done;            /* the last frame decoded (or passed over while suspended) */
+    double last_key_req;
+    long st_frames, st_bytes, st_keys, st_refines, st_udp_frames, st_nacks, st_lost, st_keyreqs;
+    double dec_ms;
+    /* UDP */
+    volatile LONG transport;       /* SRVS_TRANSPORT_* */
+    volatile LONG udp_on;          /* the server sends the video over UDP (UDP_STATE) */
+    volatile LONG udp_stop;        /* the UDP thread ends */
+    HANDLE udp_thread;             /* session thread only (read by the UI: set once) */
+    srv_udp *udp;
 };
 
 static void session_unref(srv_session *s)
@@ -91,6 +115,7 @@ static void session_unref(srv_session *s)
     if (s->cout_next) { SecureZeroMemory(s->cout_next, s->cout_len); free(s->cout_next); }
     srvlink_close(s->conn);
     ID3D11Device_Release(s->dev);
+    DeleteCriticalSection(&s->dec_cs);
     free(s->frame);
     free(s);
 }
@@ -188,6 +213,396 @@ static const char *bye_text(uint8_t r)
     }
 }
 
+/*
+ * Under dec_cs, from either thread: one complete frame to the decoder, then the statistics, the
+ * keyframe request after a frame that does not decode, the latency and the UI. Returns
+ * vdec_decode's result, or -3 when the session must end (s->err says why); *dt_ms the decode time.
+ */
+static int deliver(srv_session *s, srv_conn *c, const uint8_t *data, size_t total, uint32_t frame, uint8_t flags,
+                   uint16_t w, uint16_t h, double frame_t0, double *dt_ms)
+{
+    double t0, dt;
+    int r, fc = (flags & RMCP_VF_HEVC) ? RMCP_CODEC_HEVC : RMCP_CODEC_H264;
+    vdec *dec = s->dec;
+    char err[200];
+    *dt_ms = 0;
+    s->have_last = true;
+    s->last_done = frame;
+    if (!dec) return -2;
+    if (fc != vdec_codec(dec) && (flags & RMCP_VF_KEY)) {
+        /* the server encodes another codec (it fell back to H.264, or we asked): follow it */
+        vdec *nd = vdec_create(s->dev, fc, err, sizeof err), *old;
+        if (!nd) { snprintf(s->err, sizeof s->err, "decoder: %s", err); return -3; }
+        LOG("srv: the server sends %s: decoder switched", fc == RMCP_CODEC_HEVC ? "HEVC" : "H.264");
+        AcquireSRWLockExclusive(&s->lock);
+        old = s->dec;
+        s->dec = dec = nd;
+        ReleaseSRWLockExclusive(&s->lock);
+        vdec_destroy(old);
+    }
+    t0 = now_ms();
+    r = vdec_decode(dec, data, total, (int64_t)frame * 333333, w, h);
+    dt = now_ms() - t0;
+    *dt_ms = dt;
+    s->st_frames++;
+    s->st_bytes += (long)total;
+    s->st_keys += (flags & RMCP_VF_KEY) != 0;
+    s->st_refines += (flags & RMCP_VF_REFINE) != 0;
+    s->dec_ms += dt;
+    if (fc == RMCP_CODEC_HEVC && (flags & RMCP_VF_KEY))
+        s->hevc_bad = r < 0 ? s->hevc_bad + 1 : 0;
+    if (s->hevc_bad >= 2 && s->codec == RMCP_CODEC_HEVC) {
+        /* the HEVC decoder does not work here (no extension, or this GPU refuses the size) */
+        LOG("srv: HEVC frames do not decode on this PC: asking for H.264");
+        s->codec = RMCP_CODEC_H264;
+        s->hevc_bad = 0;
+        send_start(s, c);
+    } else if (r < 0 && t0 - s->last_key_req > KEY_REQ_MS) {
+        uint8_t k = RMCP_KEYFRAME_REQ;
+        LOG("srv: frame %u not decodable: asking for a keyframe", frame);
+        srvlink_send(c, &k, 1);
+        s->last_key_req = t0;
+    }
+    if (r == 1 && !(flags & RMCP_VF_REFINE)) {
+        /* input -> first new picture: only a frame that started arriving after the input */
+        LONG64 in = s->lat_in_us;
+        if (in && frame_t0 * 1000.0 >= (double)in && InterlockedCompareExchange64(&s->lat_in_us, 0, in) == in) {
+            float ms = (float)(now_ms() - (double)in / 1000.0);
+            s->lat[s->lat_n++ % LAT_N] = ms;
+            s->lat_all[s->lat_all_n++ % LAT_N] = ms;
+        }
+    }
+    if (r == 1 && !s->suspended) s->hold = false;      /* a picture from after the resume */
+    if (r == 1 && !s->hold && InterlockedExchange(&s->posted, 1) == 0) post(s, SRVS_EV_FRAME);
+    return r;
+}
+
+/* ---------- UDP: reassembly, acknowledgements, losses (docs/UDP_TRANSPORT.md) ---------- */
+
+typedef struct uframe {
+    bool used;
+    rmcp_uvideo v;                 /* frame, prev, flags, size, total, count (index unused) */
+    uint8_t *data, *have;          /* the frame; one byte per fragment: arrived */
+    size_t cap, have_cap;
+    uint16_t got, hi;              /* fragments arrived; highest index arrived + 1 */
+    double t_first, t_last, nack_ms, prev_nack_ms;
+} uframe;
+
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+static bool newer(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+
+static uframe *uf_find(uframe *fs, uint32_t frame)
+{
+    for (int i = 0; i < UDP_SLOTS; i++)
+        if (fs[i].used && fs[i].v.frame == frame) return &fs[i];
+    return NULL;
+}
+
+/* A slot for a new frame: a free one, else the oldest frame's. NULL without memory. */
+static uframe *uf_take(uframe *fs, const rmcp_uvideo *v, double t)
+{
+    uframe *f = NULL;
+    for (int i = 0; i < UDP_SLOTS && !f; i++)
+        if (!fs[i].used) f = &fs[i];
+    if (!f) {
+        f = &fs[0];
+        for (int i = 1; i < UDP_SLOTS; i++)
+            if (newer(f->v.frame, fs[i].v.frame)) f = &fs[i];
+    }
+    if (f->cap < v->total) {
+        uint8_t *nb = realloc(f->data, v->total);
+        if (!nb) return NULL;
+        f->data = nb;
+        f->cap = v->total;
+    }
+    if (f->have_cap < v->count) {
+        uint8_t *nb = realloc(f->have, v->count);
+        if (!nb) return NULL;
+        f->have = nb;
+        f->have_cap = v->count;
+    }
+    memset(f->have, 0, v->count);
+    f->v = *v;
+    f->got = f->hi = 0;
+    f->t_first = f->t_last = t;
+    f->nack_ms = f->prev_nack_ms = -1e9;
+    f->used = true;
+    return f;
+}
+
+/* Adds the ranges of fragments missing in [0, end) of f; false when the feedback is full. */
+static bool nack_ranges(rmcp_ufeedback *fb, const uframe *f, uint16_t end, long *lost)
+{
+    for (uint16_t i = 0; i < end;) {
+        uint16_t j;
+        if (f->have[i]) { i++; continue; }
+        for (j = i; j < end && !f->have[j]; j++) {}
+        if (fb->n >= RMCP_FB_MAX_RANGES) return false;
+        fb->r[fb->n].frame = f->v.frame;
+        fb->r[fb->n].first = i;
+        fb->r[fb->n].count = (uint16_t)(j - i);
+        fb->n++;
+        *lost += j - i;
+        i = j;
+    }
+    return true;
+}
+
+typedef struct udp_ctx {
+    srv_session *s;
+    srv_conn *c;
+    srv_udp *u;
+    uframe f[UDP_SLOTS];
+    uint8_t pt[RMCP_UDP_MAX];
+    double last_rx, last_fb;
+} udp_ctx;
+
+/*
+ * Feedback to the server: the last frame decoded (cumulative), DECODED with its decode time when
+ * it was decoded just now, and the fragments and frames found missing whose turn has come.
+ * Sent when there is news, or with force (the repeat that keeps the path alive).
+ */
+static void udp_feedback_send(udp_ctx *x, uint8_t extra, uint32_t decode_us, bool force)
+{
+    srv_session *s = x->s;
+    rmcp_ufeedback fb;
+    uint8_t m[RMCP_UDP_MAX_PT];
+    size_t n;
+    double t = now_ms(), rtt = s->rtt_ms > 0 ? s->rtt_ms : 100.0;
+    double gap = MIN(NACK_MAX_MS, MAX(NACK_MIN_MS, 1.2 * rtt));
+    long lost = 0;
+    int nacked = 0;
+    memset(&fb, 0, sizeof fb);
+    EnterCriticalSection(&s->dec_cs);
+    if (s->have_last) {
+        fb.flags = RMCP_FB_DONE | extra;
+        fb.done = s->last_done;
+        fb.decode_us = decode_us;
+    }
+    for (int i = 0; i < UDP_SLOTS; i++) {
+        uframe *f = &x->f[i];
+        bool later = false;
+        if (!f->used) continue;
+        /* a frame whose predecessor never showed up at all: the whole predecessor */
+        if (!(f->v.flags & RMCP_VF_KEY) && f->v.prev != RMCP_U_NO_PREV && s->have_last && newer(f->v.prev, s->last_done) &&
+            !uf_find(x->f, f->v.prev) && t - f->prev_nack_ms >= gap && fb.n < RMCP_FB_MAX_RANGES) {
+            fb.r[fb.n].frame = f->v.prev;
+            fb.r[fb.n].first = 0;
+            fb.r[fb.n].count = RMCP_FB_ALL;
+            fb.n++;
+            f->prev_nack_ms = t;
+            nacked++;
+        }
+        if (f->got == f->v.count || t - f->nack_ms < gap) continue;
+        for (int k = 0; k < UDP_SLOTS; k++)
+            if (x->f[k].used && newer(x->f[k].v.frame, f->v.frame)) later = true;
+        {
+            /* gaps below the highest fragment arrived (they come in order); the tail too once a
+               later frame has started or nothing came for a while */
+            long before = lost;
+            nack_ranges(&fb, f, later || t - f->t_last > TAIL_WAIT_MS ? f->v.count : f->hi, &lost);
+            if (lost > before) {
+                f->nack_ms = t;
+                nacked++;
+            }
+        }
+    }
+    s->st_nacks += nacked;
+    s->st_lost += lost;
+    LeaveCriticalSection(&s->dec_cs);
+    if (!force && !extra && !fb.n) return;
+    if (!fb.flags && !fb.n) return;               /* nothing decoded yet and nothing missing */
+    n = rmcp_put_ufeedback(m, sizeof m, &fb);
+    if (n && srvlink_udp_send(x->u, RMCP_U_FEEDBACK, m, n)) x->last_fb = t;
+}
+
+/* Decodes every frame that can be: complete, newer than the last one decoded, and a keyframe or
+   the successor of the last one decoded. False when the session must end. */
+static bool udp_deliver(udp_ctx *x)
+{
+    srv_session *s = x->s;
+    for (;;) {
+        uframe *best = NULL;
+        double dt = 0;
+        int r = 0;
+        uint32_t frame;
+        EnterCriticalSection(&s->dec_cs);
+        for (int i = 0; i < UDP_SLOTS; i++) {
+            uframe *f = &x->f[i];
+            if (!f->used) continue;
+            if (s->have_last && !newer(f->v.frame, s->last_done)) {     /* passed over */
+                f->used = false;
+                continue;
+            }
+            if (f->got == f->v.count && ((f->v.flags & RMCP_VF_KEY) || (s->have_last && f->v.prev == s->last_done)) &&
+                (!best || newer(best->v.frame, f->v.frame)))
+                best = f;
+        }
+        if (!best) {
+            LeaveCriticalSection(&s->dec_cs);
+            return true;
+        }
+        frame = best->v.frame;
+        if (s->suspended) {                       /* frames still on their way after StopVideo */
+            s->have_last = true;
+            s->last_done = frame;
+        } else {
+            r = deliver(s, x->c, best->data, best->v.total, frame, best->v.flags, best->v.w, best->v.h, best->t_first, &dt);
+            s->st_udp_frames++;
+        }
+        best->used = false;
+        LeaveCriticalSection(&s->dec_cs);
+        if (r == -3) return false;
+        udp_feedback_send(x, RMCP_FB_DECODED, (uint32_t)(dt * 1000.0), true);
+    }
+}
+
+/* A frame that cannot be decoded for too long (a lost fragment the server no longer has, or a
+   predecessor lost for good): a keyframe is asked for over TCP, at most once a second. */
+static void udp_check_blocked(udp_ctx *x)
+{
+    srv_session *s = x->s;
+    double t = now_ms(), rtt = s->rtt_ms > 0 ? s->rtt_ms : 100.0;
+    uframe *oldest = NULL;
+    EnterCriticalSection(&s->dec_cs);
+    for (int i = 0; i < UDP_SLOTS; i++)
+        if (x->f[i].used && (!oldest || newer(oldest->v.frame, x->f[i].v.frame))) oldest = &x->f[i];
+    /* after a request the keyframe is on its way: a second one would only delay it (KEY_WAIT_MS) */
+    if (oldest && t - oldest->t_first > MAX(BLOCKED_MIN_MS, 3 * rtt) && t - s->last_key_req > KEY_WAIT_MS) {
+        uint8_t k = RMCP_KEYFRAME_REQ;
+        LOG("srv: UDP: frame %u not decodable after %.0f ms (%u of %u fragments): asking for a keyframe", oldest->v.frame,
+            t - oldest->t_first, oldest->got, oldest->v.count);
+        srvlink_send(x->c, &k, 1);
+        s->last_key_req = t;
+        s->st_keyreqs++;
+    }
+    LeaveCriticalSection(&s->dec_cs);
+}
+
+static void udp_fragment(udp_ctx *x, const uint8_t *m, size_t n)
+{
+    srv_session *s = x->s;
+    rmcp_uvideo v;
+    const uint8_t *frag;
+    size_t fl;
+    uframe *f;
+    double t = now_ms();
+    bool old;
+    if (!rmcp_get_uvideo(m, n, &v, &frag, &fl)) return;
+    EnterCriticalSection(&s->dec_cs);
+    old = s->have_last && !newer(v.frame, s->last_done);
+    LeaveCriticalSection(&s->dec_cs);
+    if (old) return;                              /* a retransmission that came late, or a stale frame */
+    f = uf_find(x->f, v.frame);
+    if (f && (f->v.total != v.total || f->v.prev != v.prev || f->v.flags != v.flags)) return;   /* cannot be */
+    if (!f && !(f = uf_take(x->f, &v, t))) return;
+    if (f->have[v.index]) return;                 /* a duplicate (a retransmission that was not needed) */
+    memcpy(f->data + (size_t)v.index * RMCP_U_FRAG, frag, fl);
+    f->have[v.index] = 1;
+    f->got++;
+    f->hi = (uint16_t)MAX(f->hi, v.index + 1u);
+    f->t_last = t;
+}
+
+static DWORD WINAPI udp_thread(void *arg)
+{
+    udp_ctx *x = arg;
+    srv_session *s = x->s;
+    uint8_t type, m[8];
+    size_t n;
+    double t0 = now_ms(), last_hello = -1e9, t;
+    uint32_t seq = 0;
+    bool passed = false;
+    /* the path first: hellos until one is answered */
+    while (!s->udp_stop && !passed) {
+        int r;
+        t = now_ms();
+        if (t - t0 > HELLO_GIVE_UP_MS) break;
+        if (t - last_hello >= HELLO_EVERY_MS) {
+            uint8_t b[4];
+            seq++;
+            b[0] = (uint8_t)(seq >> 24); b[1] = (uint8_t)(seq >> 16); b[2] = (uint8_t)(seq >> 8); b[3] = (uint8_t)seq;
+            srvlink_udp_send(x->u, RMCP_U_HELLO, b, 4);
+            last_hello = t;
+        }
+        r = srvlink_udp_recv(x->u, 50, &type, x->pt, &n);
+        if (r < 0) break;
+        if (r == 1 && type == RMCP_U_HELLO_ACK && n == 4 && be32(x->pt) >= 1 && be32(x->pt) <= seq) passed = true;
+    }
+    if (s->udp_stop) goto out;
+    if (!passed) {
+        LOG("srv: UDP does not pass (no answer in %.0f s: a firewall, or the network): video over TCP", HELLO_GIVE_UP_MS / 1000);
+        srvlink_send(x->c, m, rmcp_put_u8(m, sizeof m, RMCP_UDP_WANT, 0));
+        goto out;
+    }
+    LOG("srv: UDP passes (answered in %.0f ms): video over UDP from the server's next frame", now_ms() - t0);
+    m[0] = RMCP_UDP_READY;
+    srvlink_send(x->c, m, 1);
+    x->last_rx = x->last_fb = now_ms();
+    while (!s->udp_stop) {
+        bool pending = false;
+        int r;
+        for (int i = 0; i < UDP_SLOTS; i++) pending |= x->f[i].used;
+        r = srvlink_udp_recv(x->u, pending ? 10 : 50, &type, x->pt, &n);
+        t = now_ms();
+        if (r < 0) {
+            LOG("srv: UDP: receive error %d: back to TCP", WSAGetLastError());
+            srvlink_send(x->c, m, rmcp_put_u8(m, sizeof m, RMCP_UDP_WANT, 0));
+            break;
+        }
+        if (r == 1) {
+            x->last_rx = t;
+            if (type == RMCP_U_VIDEO) udp_fragment(x, x->pt, n);
+        }
+        if (!udp_deliver(x)) {
+            srvlink_abort(x->c);                  /* the session thread ends the session (s->err) */
+            break;
+        }
+        if (!s->udp_on) continue;                 /* not switched yet, or back on TCP */
+        if (t - x->last_rx > UDP_SILENT_MS) {
+            LOG("srv: UDP: nothing from the server for %.1f s: back to TCP", (t - x->last_rx) / 1000);
+            srvlink_send(x->c, m, rmcp_put_u8(m, sizeof m, RMCP_UDP_WANT, 0));
+            break;
+        }
+        udp_check_blocked(x);
+        udp_feedback_send(x, 0, 0, t - x->last_fb >= FEEDBACK_EVERY_MS);
+    }
+out:
+    for (int i = 0; i < UDP_SLOTS; i++) {
+        free(x->f[i].data);
+        free(x->f[i].have);
+    }
+    free(x);
+    return 0;
+}
+
+/* The server offered UDP on port: the socket and its thread (session thread). */
+static void udp_begin(srv_session *s, srv_conn *c, uint16_t port)
+{
+    char err[160];
+    uint8_t m[4];
+    udp_ctx *x;
+    srv_udp *u = srvlink_udp_open(c, port, err, sizeof err);
+    if (u) {
+        snprintf(err, sizeof err, "no thread");
+        if ((x = calloc(1, sizeof *x))) {
+            x->s = s;
+            x->c = c;
+            x->u = u;
+            s->udp = u;
+            InterlockedExchange(&s->udp_stop, 0);
+            s->udp_thread = CreateThread(NULL, 0, udp_thread, x, 0, NULL);
+            if (s->udp_thread) return;
+            free(x);
+        }
+    }
+    LOG("srv: UDP not available here (%s): video over TCP", err);
+    srvlink_udp_close(u);
+    s->udp = NULL;
+    srvlink_send(c, m, rmcp_put_u8(m, sizeof m, RMCP_UDP_WANT, 0));
+}
+
 static DWORD WINAPI session_thread(void *arg)
 {
     srv_session *s = arg;
@@ -197,8 +612,7 @@ static DWORD WINAPI session_thread(void *arg)
     uint32_t cur = 0;
     size_t total = 0, filled = 0;
     bool assembling = false;
-    double last_key_req = -1e9, st_t0, dec_ms = 0, rtt_ms = 0;
-    long st_frames = 0, st_bytes = 0, st_keys = 0, st_refines = 0;
+    double st_t0, rtt_ms = 0;
     char err[200];
 
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -233,6 +647,12 @@ static DWORD WINAPI session_thread(void *arg)
         uint8_t m[4];
         if (s->want_clip) srvlink_send(c, m, rmcp_put_u8(m, sizeof m, RMCP_CLIP_ENABLE, 1));
         if (s->want_audio != RMCP_AUDIO_OFF) srvlink_send(c, m, rmcp_put_u8(m, sizeof m, RMCP_AUDIO_SET, (uint8_t)s->want_audio));
+    }
+    if (info.version >= RMCP_LEVEL_UDP && s->transport == SRVS_TRANSPORT_AUTO) {
+        uint8_t m[4];
+        srvlink_send(c, m, rmcp_put_u8(m, sizeof m, RMCP_UDP_WANT, 1));    /* the server answers UDP_OFFER */
+    } else if (s->transport == SRVS_TRANSPORT_AUTO) {
+        LOG("srv: the server does not know UDP yet (level %u): video over TCP", info.version);
     }
     post(s, SRVS_EV_READY);
     srvlink_set_timeout(c, 0);       /* frames come when the screen changes; srvs_stop aborts the read */
@@ -273,58 +693,32 @@ static DWORD WINAPI session_thread(void *arg)
             memcpy(s->frame + filled, chunk, clen);
             filled += clen;
             if (filled == total) {
-                double t0, dt;
-                int r, fc = (v.flags & RMCP_VF_HEVC) ? RMCP_CODEC_HEVC : RMCP_CODEC_H264;
-                if (fc != vdec_codec(dec) && (v.flags & RMCP_VF_KEY)) {
-                    /* the server encodes another codec (it fell back to H.264, or we asked): follow it */
-                    vdec *nd = vdec_create(s->dev, fc, err, sizeof err), *old;
-                    if (!nd) { snprintf(s->err, sizeof s->err, "decoder: %s", err); break; }
-                    LOG("srv: the server sends %s: decoder switched", fc == RMCP_CODEC_HEVC ? "HEVC" : "H.264");
-                    AcquireSRWLockExclusive(&s->lock);
-                    old = s->dec;
-                    s->dec = dec = nd;
-                    ReleaseSRWLockExclusive(&s->lock);
-                    vdec_destroy(old);
-                }
-                t0 = now_ms();
-                r = vdec_decode(dec, s->frame, total, (int64_t)cur * 333333, v.w, v.h);
                 uint8_t m[16];
-                size_t an;
-                dt = now_ms() - t0;
+                double dt;
+                int r;
                 assembling = false;
-                an = rmcp_put_ack(m, sizeof m, cur, (uint32_t)(dt * 1000.0));
-                srvlink_send(c, m, an);
-                st_frames++;
-                st_bytes += (long)total;
-                st_keys += (v.flags & RMCP_VF_KEY) != 0;
-                st_refines += (v.flags & RMCP_VF_REFINE) != 0;
-                dec_ms += dt;
-                if (fc == RMCP_CODEC_HEVC && (v.flags & RMCP_VF_KEY))
-                    s->hevc_bad = r < 0 ? s->hevc_bad + 1 : 0;
-                if (s->hevc_bad >= 2 && s->codec == RMCP_CODEC_HEVC) {
-                    /* the HEVC decoder does not work here (no extension, or this GPU refuses the size) */
-                    LOG("srv: HEVC frames do not decode on this PC: asking for H.264");
-                    s->codec = RMCP_CODEC_H264;
-                    s->hevc_bad = 0;
-                    send_start(s, c);
-                } else if (r < 0 && t0 - last_key_req > KEY_REQ_MS) {
-                    uint8_t k = RMCP_KEYFRAME_REQ;
-                    LOG("srv: frame %u not decodable: asking for a keyframe", cur);
-                    srvlink_send(c, &k, 1);
-                    last_key_req = t0;
-                }
-                if (r == 1 && !(v.flags & RMCP_VF_REFINE)) {
-                    /* input -> first new picture: only a frame that started arriving after the input */
-                    LONG64 in = s->lat_in_us;
-                    if (in && s->frame_t0 * 1000.0 >= (double)in && InterlockedCompareExchange64(&s->lat_in_us, 0, in) == in) {
-                        float ms = (float)(now_ms() - (double)in / 1000.0);
-                        s->lat[s->lat_n++ % LAT_N] = ms;
-                        s->lat_all[s->lat_all_n++ % LAT_N] = ms;
-                    }
-                }
-                if (r == 1 && !s->suspended) s->hold = false;      /* a picture from after the resume */
-                if (r == 1 && !s->hold && InterlockedExchange(&s->posted, 1) == 0) post(s, SRVS_EV_FRAME);
+                EnterCriticalSection(&s->dec_cs);
+                r = deliver(s, c, s->frame, total, cur, v.flags, v.w, v.h, s->frame_t0, &dt);
+                LeaveCriticalSection(&s->dec_cs);
+                if (r == -3) break;
+                srvlink_send(c, m, rmcp_put_ack(m, sizeof m, cur, (uint32_t)(dt * 1000.0)));
             }
+        } else if (s->msgbuf[0] == RMCP_UDP_OFFER) {
+            uint16_t port;
+            if (!rmcp_get_udp_offer(s->msgbuf, n, &port)) {
+                snprintf(s->err, sizeof s->err, "offerta UDP non valida dal server");
+                break;
+            }
+            if (!s->udp_thread && s->transport == SRVS_TRANSPORT_AUTO) udp_begin(s, c, port);
+        } else if (s->msgbuf[0] == RMCP_UDP_STATE) {
+            bool on;
+            uint32_t from;
+            if (!rmcp_get_udp_state(s->msgbuf, n, &on, &from)) {
+                snprintf(s->err, sizeof s->err, "stato UDP non valido dal server");
+                break;
+            }
+            InterlockedExchange(&s->udp_on, on);
+            LOG("srv: the server sends the video over %s from frame %u", on ? "UDP" : "TCP", from);
         } else if (s->msgbuf[0] == RMCP_CURSOR) {
             cursor_received(s, s->msgbuf, n);
         } else if (s->msgbuf[0] == RMCP_INPUT_STATE) {
@@ -422,14 +816,21 @@ static DWORD WINAPI session_thread(void *arg)
         }
         if (now_ms() - st_t0 >= 5000) {
             double secs = (now_ms() - st_t0) / 1000.0;
-            char lt[96];
+            char lt[96], ut[128] = "";
+            EnterCriticalSection(&s->dec_cs);
             lat_text(s->lat, MIN(s->lat_n, LAT_N), lt, sizeof lt);
             s->lat_n = 0;
+            if (s->udp_on || s->st_udp_frames || s->st_nacks || s->st_keyreqs)
+                snprintf(ut, sizeof ut, "; UDP: %ld frame(s), %ld NACK(s) for %ld fragment(s), %ld keyframe request(s)",
+                         s->st_udp_frames, s->st_nacks, s->st_lost, s->st_keyreqs);
             LOG("srv: %.1f fps, %.2f Mbit/s, %ld keyframe(s), %ld refinement(s), decode %.1f ms per frame, "
-                "ping %.0f ms (behind the video), input -> new picture %s",
-                st_frames / secs, st_bytes * 8.0 / 1e6 / secs, st_keys, st_refines, st_frames ? dec_ms / st_frames : 0.0, rtt_ms, lt);
-            st_frames = st_bytes = st_keys = st_refines = 0;
-            dec_ms = 0;
+                "ping %.0f ms (behind the video), input -> new picture %s%s",
+                s->st_frames / secs, s->st_bytes * 8.0 / 1e6 / secs, s->st_keys, s->st_refines,
+                s->st_frames ? s->dec_ms / s->st_frames : 0.0, rtt_ms, lt, ut);
+            s->st_frames = s->st_bytes = s->st_keys = s->st_refines = 0;
+            s->st_udp_frames = s->st_nacks = s->st_lost = s->st_keyreqs = 0;
+            s->dec_ms = 0;
+            LeaveCriticalSection(&s->dec_cs);
             st_t0 = now_ms();
         }
     }
@@ -444,6 +845,13 @@ out:
         char lt[96];
         lat_text(s->lat_all, MIN(s->lat_all_n, LAT_N), lt, sizeof lt);
         LOG("srv: session: input -> new picture %s (last %d inputs)", lt, MIN(s->lat_all_n, LAT_N));
+    }
+    if (s->udp_thread) {                  /* it decodes too: done before the decoder goes */
+        InterlockedExchange(&s->udp_stop, 1);
+        WaitForSingleObject(s->udp_thread, INFINITE);
+        if (srvlink_udp_refused(s->udp)) LOG("srv: UDP: %ld datagram(s) refused (did not verify)", srvlink_udp_refused(s->udp));
+        srvlink_udp_close(s->udp);
+        s->udp = NULL;
     }
     LOG("srv: video session ended%s%s", s->err[0] ? ": " : "", s->err);
     if (s->audio) { aout_destroy(s->audio); s->audio = NULL; }
@@ -463,7 +871,7 @@ out:
 }
 
 srv_session *srvs_start(const char *host, ID3D11Device *dev, uint32_t display, int w, int h, int quality,
-                        bool video, HWND hwnd, UINT msg, uint32_t id)
+                        int transport, bool video, HWND hwnd, UINT msg, uint32_t id)
 {
     srv_session *s = calloc(1, sizeof *s);
     if (!s || !dev) { free(s); return NULL; }
@@ -479,6 +887,9 @@ srv_session *srvs_start(const char *host, ID3D11Device *dev, uint32_t display, i
     s->quality = MAX(0, MIN(SRVS_QUALITIES - 1, quality));
     s->codec = vdec_available(RMCP_CODEC_HEVC) ? RMCP_CODEC_HEVC : RMCP_CODEC_H264;   /* HEVC if Windows has it */
     s->suspended = !video;
+    s->transport = transport == SRVS_TRANSPORT_TCP ? SRVS_TRANSPORT_TCP : SRVS_TRANSPORT_AUTO;
+    s->last_key_req = -1e9;
+    InitializeCriticalSection(&s->dec_cs);
     InitializeSRWLock(&s->lock);
     InitializeSRWLock(&s->clip_lock);
     InitializeConditionVariable(&s->clip_cv);
@@ -488,6 +899,7 @@ srv_session *srvs_start(const char *host, ID3D11Device *dev, uint32_t display, i
     s->thread = CreateThread(NULL, 0, session_thread, s, 0, NULL);
     if (!s->thread) {
         ID3D11Device_Release(dev);
+        DeleteCriticalSection(&s->dec_cs);
         free(s);
         return NULL;
     }
@@ -752,6 +1164,24 @@ void srvs_set_audio(srv_session *s, int mode)
 }
 
 int srvs_audio_state(srv_session *s) { return s ? (int)s->audio_state : -1; }
+
+void srvs_set_transport(srv_session *s, int transport)
+{
+    uint8_t m[4];
+    size_t n;
+    if (!s || transport < 0 || transport >= SRVS_TRANSPORTS || InterlockedExchange(&s->transport, transport) == transport) return;
+    if (transport == SRVS_TRANSPORT_TCP) {
+        InterlockedExchange(&s->udp_stop, 1);    /* the UDP thread ends; the server goes back at a keyframe */
+        n = rmcp_put_u8(m, sizeof m, RMCP_UDP_WANT, 0);
+    } else if (!s->udp_thread) {
+        n = rmcp_put_u8(m, sizeof m, RMCP_UDP_WANT, 1);
+    } else {
+        return;
+    }
+    AcquireSRWLockShared(&s->lock);
+    if (s->conn && s->level >= RMCP_LEVEL_UDP) srvlink_send(s->conn, m, n);
+    ReleaseSRWLockShared(&s->lock);
+}
 
 /* Sends the pending Windows clipboards one after the other: offer, then paced chunks. */
 static DWORD WINAPI clip_send_thread(void *arg)

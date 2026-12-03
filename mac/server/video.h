@@ -17,6 +17,11 @@ void video_keyframe(video *v);
    wheel, after which the log measures how long the Mac takes to show a change. */
 void video_input(video *v, bool expect);
 void video_stop(video *v);
+/* UDP (udp.c): on, the next frame goes over UDP (UDP_STATE on, over TCP, first); off, back to TCP
+   from the next keyframe. */
+void video_transport(video *v, bool udp);
+/* A U_FEEDBACK plaintext from the client (udp.c's receive thread): acknowledgements, losses. */
+void video_udp_feedback(video *v, const uint8_t *m, size_t n);
 /* A new client session: the target and base round trip of the previous one do not apply. */
 void video_session_begin(void);
 

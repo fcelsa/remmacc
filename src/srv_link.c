@@ -99,6 +99,7 @@ struct srv_conn {
     net_conn conn;
     volatile LONG abort;
     noise_cipher tx, rx;
+    rmcp_udp_keys ukeys;               /* for the UDP channel, from the handshake hash */
     CRITICAL_SECTION send_cs;          /* the nonce order must be the wire order */
     uint8_t rbuf[NOISE_MAX_MSG];       /* one received record (ciphertext) */
     uint8_t sbuf[NOISE_MAX_MSG];       /* one record being sent */
@@ -207,6 +208,7 @@ static srv_conn *link_open(const char *host, const char *pairing, bool files, rm
         snprintf(err, errlen, "handshake non riuscito");
         goto done;
     }
+    rmcp_udp_keys_derive(hash, &l->ukeys);
     {
         char name[RMCP_MAX_NAME + 1] = "PC";
         wchar_t wn[64];
@@ -285,4 +287,106 @@ srv_conn *srvlink_connect_files(const char *host, rmcp_info *info, char *err, si
 {
     bool paired_now;
     return link_open(host, NULL, true, info, &paired_now, err, errlen);
+}
+
+/* ---------- UDP channel ---------- */
+
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
+struct srv_udp {
+    SOCKET s;
+    rmcp_udp_keys k;
+    CRITICAL_SECTION send_cs;          /* one counter per datagram, never reused */
+    uint64_t counter;
+    rmcp_replay replay;                /* receiving thread only */
+    volatile LONG refused;
+    uint8_t rbuf[RMCP_UDP_MAX + 64];
+};
+
+srv_udp *srvlink_udp_open(srv_conn *l, uint16_t port, char *err, size_t errlen)
+{
+    struct sockaddr_storage ss;
+    int sl = sizeof ss, buf = 1 << 20;
+    BOOL off = FALSE;
+    DWORD ret = 0;
+    srv_udp *u;
+    if (!port || getpeername(l->conn.s, (struct sockaddr *)&ss, &sl) != 0) {
+        snprintf(err, errlen, "indirizzo del server non disponibile");
+        return NULL;
+    }
+    if (ss.ss_family == AF_INET) ((struct sockaddr_in *)&ss)->sin_port = htons(port);
+    else if (ss.ss_family == AF_INET6) ((struct sockaddr_in6 *)&ss)->sin6_port = htons(port);
+    else { snprintf(err, errlen, "famiglia di indirizzi non gestita"); return NULL; }
+    u = calloc(1, sizeof *u);
+    if (!u) { snprintf(err, errlen, "memoria insufficiente"); return NULL; }
+    u->s = socket(ss.ss_family, SOCK_DGRAM, IPPROTO_UDP);
+    if (u->s == INVALID_SOCKET) {
+        snprintf(err, errlen, "socket UDP: errore %d", WSAGetLastError());
+        free(u);
+        return NULL;
+    }
+    /* an ICMP "port unreachable" would otherwise fail the next receive with WSAECONNRESET */
+    WSAIoctl(u->s, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &ret, NULL, NULL);
+    setsockopt(u->s, SOL_SOCKET, SO_RCVBUF, (const char *)&buf, sizeof buf);
+    /* connected: the system passes only datagrams from the server's address and port */
+    if (connect(u->s, (struct sockaddr *)&ss, sl) != 0) {
+        snprintf(err, errlen, "connect UDP: errore %d", WSAGetLastError());
+        closesocket(u->s);
+        free(u);
+        return NULL;
+    }
+    u->k = l->ukeys;
+    InitializeCriticalSection(&u->send_cs);
+    return u;
+}
+
+bool srvlink_udp_send(srv_udp *u, uint8_t type, const uint8_t *pt, size_t n)
+{
+    static const uint8_t none[1];
+    uint8_t out[RMCP_UDP_MAX];
+    size_t len;
+    bool ok;
+    EnterCriticalSection(&u->send_cs);
+    len = rmcp_udp_seal(u->k.c2s, type, u->k.id, u->counter++, n ? pt : none, n, out);
+    ok = len && send(u->s, (const char *)out, (int)len, 0) == (int)len;
+    LeaveCriticalSection(&u->send_cs);
+    return ok;
+}
+
+int srvlink_udp_recv(srv_udp *u, int timeout_ms, uint8_t *type, uint8_t *pt, size_t *n)
+{
+    fd_set rd;
+    struct timeval tv = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
+    uint64_t id, counter;
+    int r;
+    FD_ZERO(&rd);
+    FD_SET(u->s, &rd);
+    r = select(0, &rd, NULL, NULL, &tv);
+    if (r < 0) return -1;
+    if (r == 0) return 0;
+    r = recv(u->s, (char *)u->rbuf, sizeof u->rbuf, 0);
+    if (r < 0) {
+        int e = WSAGetLastError();
+        return e == WSAECONNRESET || e == WSAEMSGSIZE || e == WSAEWOULDBLOCK ? 0 : -1;
+    }
+    if (!rmcp_udp_peek(u->rbuf, (size_t)r, type, &id, &counter) || id != u->k.id || !rmcp_replay_check(&u->replay, counter) ||
+        !rmcp_udp_open(u->k.s2c, u->rbuf, (size_t)r, pt, n)) {
+        InterlockedIncrement(&u->refused);
+        return 0;
+    }
+    rmcp_replay_accept(&u->replay, counter);
+    return 1;
+}
+
+long srvlink_udp_refused(srv_udp *u) { return u ? u->refused : 0; }
+
+void srvlink_udp_close(srv_udp *u)
+{
+    if (!u) return;
+    closesocket(u->s);
+    DeleteCriticalSection(&u->send_cs);
+    SecureZeroMemory(u, sizeof *u);
+    free(u);
 }

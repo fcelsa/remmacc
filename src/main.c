@@ -125,6 +125,7 @@ static struct app {
     int server_scale_pct;    /* Apple server-side scaling, 33..100 */
     int quality;             /* enum rfb_quality */
     int srv_quality;         /* SRVS_QUALITY_*: image quality of the server's video */
+    int srv_transport;       /* SRVS_TRANSPORT_*: the server's video over UDP when it passes, or TCP only */
     bool focus_anim;         /* pointer area first during full-screen animations */
     bool input_first;        /* caret area first while typing (experimental) */
     kb_state kb;
@@ -286,6 +287,7 @@ static void settings_load(void)
     g.quality = (int)reg_dword(L"Quality", RFB_QUALITY_ADAPTIVE);
     if (g.quality < RFB_QUALITY_ADAPTIVE || g.quality > RFB_QUALITY_FULL) g.quality = RFB_QUALITY_ADAPTIVE;
     g.srv_quality = (int)MIN(reg_dword(L"ImageQuality", SRVS_QUALITY_BALANCED), (DWORD)(SRVS_QUALITIES - 1));
+    g.srv_transport = (int)MIN(reg_dword(L"VideoTransport", SRVS_TRANSPORT_AUTO), (DWORD)(SRVS_TRANSPORTS - 1));
     g.focus_anim = reg_dword(L"FocusAnim", 1) != 0;
     g.input_first = reg_dword(L"InputFirst", 0) != 0;
     g.scale_auto = reg_dword(L"ScaleAuto", 0) != 0;
@@ -314,6 +316,7 @@ static void settings_save(void)
     reg_set_dword(L"ServerScale", (DWORD)g.server_scale_pct);
     reg_set_dword(L"Quality", (DWORD)g.quality);
     reg_set_dword(L"ImageQuality", (DWORD)g.srv_quality);
+    reg_set_dword(L"VideoTransport", (DWORD)g.srv_transport);
     RegDeleteKeyValueW(HKEY_CURRENT_USER, REG_PATH, L"MaxFps");     /* the old fps choice (until 2026-12-02) */
     reg_set_dword(L"FocusAnim", g.focus_anim);
     reg_set_dword(L"InputFirst", g.input_first);
@@ -1131,7 +1134,7 @@ static void srv_video_start(void)
     to_utf8(g.host, host, sizeof host);
     srv_video_size(&w, &h);
     g.vid_w = g.vid_h = 0;
-    g.srv = srvs_start(host, render_device(g.rnd), g.disp_shown, w, h, g.srv_quality, video, g.main,
+    g.srv = srvs_start(host, render_device(g.rnd), g.disp_shown, w, h, g.srv_quality, g.srv_transport, video, g.main,
                        WM_APP_SRVS, ++g.srv_id);
     if (!g.srv) {
         bar_note(L"Server remmacc: avvio non riuscito", BAR_NOTE_MS);
@@ -1420,6 +1423,12 @@ static void pop_build(void)
             static const int imgq_ids[] = { ID_IMGQ_FIRST, ID_IMGQ_FIRST + 1, ID_IMGQ_FIRST + 2 };
             menu_toggle(m, ID_SRV_VIDEO, L"Usa il server remmacc (immagine e input)", NULL, g.srv_video, true);
             menu_chips(m, L"Qualità dell'immagine (con il server remmacc)", imgq_ids, imgq_l, 3, g.srv_quality, true);
+            {
+                /* UDP when it passes (docs/UDP_TRANSPORT.md); the Apple server (Screen Sharing) is TCP only anyway */
+                static const wchar_t *const tr_l[] = { L"Automatico", L"Solo TCP" };
+                static const int tr_ids[] = { ID_TRANSPORT_FIRST, ID_TRANSPORT_FIRST + 1 };
+                menu_chips(m, L"Trasporto video (con il server remmacc)", tr_ids, tr_l, 2, g.srv_transport, true);
+            }
             menu_chips(m, L"Audio del Mac (con il server remmacc)", audio_ids, audio_l, 3,
                        g.audio_mode == RMCP_AUDIO_CLIENT ? 0 : g.audio_mode == RMCP_AUDIO_BOTH ? 1 : 2, true);
             menu_action(m, ID_FILES, L"Trasferimento file…", NULL, g.srv_ok && g.srv_level >= RMCP_LEVEL_STEP3);
@@ -2840,6 +2849,11 @@ static void on_command(int id)
         g.srv_quality = id - ID_IMGQ_FIRST;
         settings_save();
         if (g.srv) srvs_set_quality(g.srv, g.srv_quality);
+        break;
+    case ID_TRANSPORT_FIRST + 0: case ID_TRANSPORT_FIRST + 1:
+        g.srv_transport = id - ID_TRANSPORT_FIRST;
+        settings_save();
+        if (g.srv) srvs_set_transport(g.srv, g.srv_transport);
         break;
     case ID_FOCUS_ANIM:
         g.focus_anim = !g.focus_anim;

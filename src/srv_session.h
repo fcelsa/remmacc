@@ -26,10 +26,20 @@ enum {                                    /* WPARAM of msg; LPARAM = id */
 enum { SRVS_QUALITY_FAST, SRVS_QUALITY_BALANCED, SRVS_QUALITY_BEST, SRVS_QUALITIES };
 int srvs_ceiling_kbps(int w, int h, int quality);
 
+/*
+ * Video transport (the ⋯ menu, docs/UDP_TRANSPORT.md). Automatic: with a server that knows UDP
+ * (level RMCP_LEVEL_UDP) the video goes over UDP once a hello passes both ways, and back to TCP
+ * if UDP stops; the session and everything else stay on TCP. TCP only: never UDP.
+ */
+enum { SRVS_TRANSPORT_AUTO, SRVS_TRANSPORT_TCP, SRVS_TRANSPORTS };
+
 /* video: ask for video at once; false at the lock screen (srvs_resume later). HEVC when Windows can
    decode it, falling back to H.264 by itself (the frames say which codec they are). */
 srv_session *srvs_start(const char *host, ID3D11Device *dev, uint32_t display, int w, int h, int quality,
-                        bool video, HWND hwnd, UINT msg, uint32_t id);
+                        int transport, bool video, HWND hwnd, UINT msg, uint32_t id);
+/* TCP only takes effect at once (back to TCP from the next keyframe); Automatic at once if this
+   session has not tried UDP yet, else at the next connection. */
+void srvs_set_transport(srv_session *s, int transport);
 void srvs_stop(srv_session *s);                                  /* joins the thread */
 void srvs_resize(srv_session *s, uint32_t display, int w, int h); /* a new StartVideo */
 void srvs_ping(srv_session *s);

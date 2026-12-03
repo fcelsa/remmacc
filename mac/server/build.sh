@@ -55,6 +55,7 @@ clang $CFLAGS -fobjc-arc -c sysinfo.m -o obj/sysinfo.o
 clang $CFLAGS -fobjc-arc -c video.m -o obj/video.o
 clang $CFLAGS -fobjc-arc -c input.m -o obj/input.o
 clang $CFLAGS -c files.c -o obj/files.o
+clang $CFLAGS -c udp.c -o obj/udp.o
 clang $CFLAGS -fobjc-arc -c trash.m -o obj/trash.o
 clang $CFLAGS -fobjc-arc -c agent.m -o obj/agent.o
 clang $CFLAGS -fobjc-arc -c clip.m -o obj/clip.o
@@ -62,7 +63,7 @@ clang $CFLAGS -fobjc-arc -c audio.m -o obj/audio.o
 clang $CFLAGS -fobjc-arc -c app.m -o obj/app.o
 clang $CFLAGS -fobjc-arc -c main.m -o obj/main.o
 swiftc -O -parse-as-library crypto.swift obj/noise.o obj/noise_test.o obj/rmcp.o obj/server.o obj/store.o \
-    obj/sysinfo.o obj/video.o obj/input.o obj/files.o obj/trash.o obj/agent.o obj/clip.o obj/audio.o obj/app.o obj/main.o -o obj/remmaccd \
+    obj/sysinfo.o obj/video.o obj/input.o obj/files.o obj/udp.o obj/trash.o obj/agent.o obj/clip.o obj/audio.o obj/app.o obj/main.o -o obj/remmaccd \
     -framework Foundation -framework AppKit -framework Security -framework CoreGraphics -framework SystemConfiguration \
     -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOKit \
     -framework CoreAudio -framework AudioToolbox -framework ServiceManagement -framework ApplicationServices

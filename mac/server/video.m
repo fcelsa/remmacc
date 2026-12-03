@@ -36,8 +36,20 @@
  *     takes to show a change after a key press or a click, ScreenCaptureKit's delivery delay, waiting
  *     for room, encoding, writing, and the acknowledgement's round trip (p50/p90), with the sizes;
  *   - cursor (1c): the system cursor is polled on the timer and sent when it changes (input.m).
+ *
+ * UDP (docs/UDP_TRANSPORT.md, U1), when the session has switched (video_transport):
+ *   - a frame goes out as U_VIDEO fragments through udp.c's paced queue (PACE_FACTOR times the
+ *     target), each naming the previous frame of the decode chain (`prev`), so the client never
+ *     decodes a frame whose predecessor is missing; the frame is kept until it is acknowledged;
+ *   - the client's feedback acknowledges cumulatively (everything up to `done`) and names missing
+ *     fragments, which are sent again first; if nothing is acknowledged for a while, the last
+ *     fragment of the oldest frame is sent again (a tail probe), so a lost tail is noticed;
+ *   - the switch on is told over TCP (UDP_STATE) before the first UDP frame; the way back (the
+ *     client's request, or no feedback for UDP_SILENT_MS, or a frame stuck for UDP_STUCK_MS) waits
+ *     for a keyframe, which goes over TCP after UDP_STATE off.
  * Threads: ScreenCaptureKit and the timer run on one serial queue; VideoToolbox calls back on its
- * own thread; acknowledgements come from the session thread. Shared counters are under `mx`.
+ * own thread; acknowledgements come from the session thread, UDP feedback from udp.c's receive
+ * thread. Shared counters are under `mx` (taken before udp.c's lock, never after).
  */
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -52,6 +64,7 @@
 #include "remmaccd.h"
 #include "video.h"
 #include "input.h"
+#include "udp.h"
 
 #define TILE 64
 #define NOMINAL_FPS 30         /* the encoder's clock: the per-frame budget is target / NOMINAL_FPS */
@@ -75,6 +88,11 @@
 #define BASE_WINDOW_MS 10000.0 /* the base round trip is the minimum over this window */
 #define SLOTS 64
 #define ST_MAX 512             /* timing samples kept per log window */
+#define PACE_FACTOR 2.0        /* UDP: fragments are paced at this many times the target */
+#define PACE_MIN_KBPS 3000
+#define PROBE_MIN_MS 300.0     /* UDP: a tail probe after max(this, 3 base round trips) without an ack */
+#define UDP_SILENT_MS 2000.0   /* UDP: no feedback for this long: back to TCP */
+#define UDP_STUCK_MS 3000.0    /* UDP: a frame unacknowledged for this long: back to TCP */
 
 static double now_ms(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
 
@@ -125,6 +143,19 @@ struct video {
     double _submit_ms[SLOTS];           /* when it went to the encoder */
     long _bytes[SLOTS];
     uint8_t _flags[SLOTS];
+    bool _live[SLOTS];                  /* taken and not acknowledged (or given up): counted in _in_flight */
+    uint32_t _slot_frame[SLOTS];
+    /* UDP: a frame sent over UDP is kept for retransmission until it is acknowledged */
+    uint8_t *_au[SLOTS];
+    uint32_t _au_n[SLOTS], _prev[SLOTS];
+    uint8_t _fl[SLOTS];
+    double _probe_ms[SLOTS];
+    bool _udp;                          /* frames go over UDP */
+    int _udp_switch;                    /* 1: to UDP from the next frame; -1: to TCP from the next keyframe */
+    double _udp_since;
+    bool _have_sent;
+    uint32_t _last_sent;                /* the last frame sent: the next one's `prev` */
+    long _st_nacks, _st_resent, _st_probes, _st_discarded;
     /* bitrate control (under _mx) */
     int _kbps, _ceiling;
     double _base_rtt, _win_min, _q_sum, _q_max, _rtt_window_t0, _calm_since, _base_reset_ms;
@@ -185,6 +216,7 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     NSArray *limits = @[ @(budget * FRAME_CAP_BUDGETS), @(1.0 / NOMINAL_FPS), @((long)(_kbps * 1000.0 / 8.0 * half)), @(half) ];
     OSStatus st;
     VTSessionSetProperty(_vt, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(_kbps * 1000));
+    udp_set_rate(MAX(PACE_FACTOR * _kbps, PACE_MIN_KBPS) * 1000.0 / 8.0);    /* one session, one video: udp.c's pacer */
     if (_limits_off) return;
     st = VTSessionSetProperty(_vt, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
     if (!_limits_logged) {
@@ -208,10 +240,38 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
 /* Budget of one frame at the current target, in bytes. */
 - (long)budget { return (long)(_kbps * 1000.0 / 8.0 / NOMINAL_FPS); }
 
+/* Under _mx: a frame is no longer in flight (acknowledged, dropped by the encoder, or given up). */
+- (void)releaseSlot:(int)s
+{
+    if (!_live[s]) return;
+    _live[s] = false;
+    if (_in_flight > 0) _in_flight--;
+    if (_sent_ms[s] > 0) _in_bytes = MAX(0, _in_bytes - _bytes[s]);
+    free(_au[s]);
+    _au[s] = NULL;
+    _au_n[s] = 0;
+}
+
+- (void)releaseFrame:(uint32_t)frame
+{
+    int s = (int)(frame % SLOTS);
+    if (_live[s] && _slot_frame[s] == frame) [self releaseSlot:s];
+}
+
+/* Under _mx: every frame sent and not acknowledged is given up (the client resyncs on a keyframe). */
+- (void)releaseSent
+{
+    for (int s = 0; s < SLOTS; s++)
+        if (_live[s] && _sent_ms[s] > 0) [self releaseSlot:s];
+}
+
 /* Under _mx: takes the next frame number and its slot. */
 - (uint32_t)takeFrame:(uint8_t)flags
 {
     uint32_t frame = _next_frame++;
+    [self releaseSlot:(int)(frame % SLOTS)];          /* never in practice: 64 frames are never in flight */
+    _live[frame % SLOTS] = true;
+    _slot_frame[frame % SLOTS] = frame;
     _in_flight++;
     _flags[frame % SLOTS] = flags;
     _submit_ms[frame % SLOTS] = now_ms();
@@ -298,6 +358,86 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     VTCompressionSessionEncodeFrame(_vt, _last, [self nextPts:REFINE_TICKS], kCMTimeInvalid, NULL, (void *)(uintptr_t)frame, NULL);
 }
 
+/* Any thread, not under _mx: the video goes back to TCP. What was sent over UDP and not
+   acknowledged is given up, the UDP queue emptied; the next keyframe goes over TCP, after
+   UDP_STATE off (encoded()); frames encoded before it are discarded. */
+- (void)leaveUdp
+{
+    bool was;
+    pthread_mutex_lock(&_mx);
+    was = _udp;
+    _udp_switch = _udp ? -1 : 0;        /* not yet switched: nothing to undo */
+    if (was) {
+        [self releaseSent];
+        _want_key = true;
+        if (!_pending && _last) {
+            _pending = CVPixelBufferRetain(_last);
+            _pending_ms = now_ms();
+        }
+    }
+    pthread_mutex_unlock(&_mx);
+    if (was) {
+        udp_flush();
+        dispatch_async(self.queue, ^{ [self pump]; });
+    }
+}
+
+/* Under _mx: the round trip of an acknowledged frame (slot s), for the base and the queueing
+   delay. */
+- (void)measure:(int)s decode:(uint32_t)decode_us at:(double)t
+{
+    double rtt = t - _sent_ms[s] - decode_us / 1000.0;
+    if (_sent_ms[s] > 0 && rtt > 0 && rtt < 30000) {
+        long bytes = _bytes[s];
+        double ser, q;
+        if (_st_nr < ST_MAX) _st_rtt[_st_nr++] = (float)rtt;
+        /* the base round trip: the smallest delay, re-measured every 10 s (the path may change) */
+        if (_base_rtt <= 0 || rtt < _base_rtt) _base_rtt = rtt;
+        if (_win_min <= 0 || rtt < _win_min) _win_min = rtt;
+        if (t - _base_reset_ms > BASE_WINDOW_MS) {
+            _base_rtt = _win_min;
+            _win_min = 0;
+            _base_reset_ms = t;
+        }
+        /* queueing: what is left after the base round trip and the frame's own transmission at the
+           target (kbit/s are bits per millisecond). A still screen sends nothing and changes nothing. */
+        ser = bytes * 8.0 / MAX(1, _kbps);
+        q = MAX(0.0, rtt - _base_rtt - ser);
+        _q_sum += q;
+        _q_max = MAX(_q_max, q);
+        _q_n++;
+        if (!(_flags[s] & RMCP_VF_REFINE)) _moving++;
+    }
+}
+
+/* Under _mx: once a second, the target from the queueing delay. True when it changed. */
+- (bool)retarget:(double)t
+{
+    bool change = false;
+    if (t - _rtt_window_t0 >= 1000 && _q_n > 0) {
+        double avg = _q_sum / _q_n;
+        int old = _kbps;
+        if (avg > QUEUE_SEVERE_MS) {                       /* the uplink is far behind */
+            _kbps = MAX(MIN_KBPS, _kbps * 6 / 10);
+            _calm_since = t;
+        } else if (avg > QUEUE_HIGH_MS) {
+            _kbps = MAX(MIN_KBPS, _kbps * 8 / 10);
+            _calm_since = t;
+        } else if (avg < QUEUE_LOW_MS && _moving >= 6 && t - _calm_since > 2000 && _kbps < _ceiling) {
+            /* only while the screen moves: a still screen proves nothing about the link */
+            _kbps = MIN(_ceiling, _kbps + MAX(100, _kbps / 10));
+        }
+        change = _kbps != old;
+        if (change)
+            rlog("video: target %d -> %d kbit/s (queue %.0f ms avg / %.0f max, base %.0f ms, %d moving frames)", old, _kbps,
+                 avg, _q_max, _base_rtt, _moving);
+        _q_sum = _q_max = 0;
+        _q_n = _moving = 0;
+        _rtt_window_t0 = t;
+    }
+    return change;
+}
+
 /* Annex B: 00 00 00 01 before every NAL unit; parameter sets in front of a keyframe. */
 static size_t annexb(CMSampleBufferRef sb, bool key, bool hevc, uint8_t **out)
 {
@@ -339,6 +479,28 @@ static size_t annexb(CMSampleBufferRef sb, bool key, bool hevc, uint8_t **out)
     return n;
 }
 
+/* Under _mx: fragments [first, first + count) of the frame kept in slot s, into udp.c's queue
+   (urgent: retransmissions, before the queued frames). Returns how many were queued. */
+static long udp_frags(RDVideo *v, int s, uint32_t first, uint32_t count, bool urgent)
+{
+    uint8_t pkt[RMCP_UDP_MAX_PT];
+    rmcp_uvideo h = { .frame = v->_slot_frame[s], .prev = v->_prev[s], .flags = v->_fl[s], .w = (uint16_t)v->_w,
+                      .h = (uint16_t)v->_h, .total = v->_au_n[s] };
+    long sent = 0;
+    h.count = rmcp_uvideo_count(h.total);
+    for (uint32_t i = first; i < h.count && i - first < count; i++) {
+        size_t off = (size_t)i * RMCP_U_FRAG, c = MIN((size_t)RMCP_U_FRAG, h.total - off);
+        size_t hl;
+        h.index = (uint16_t)i;
+        hl = rmcp_put_uvideo_hdr(pkt, sizeof pkt, &h);
+        if (!hl) break;
+        memcpy(pkt + hl, v->_au[s] + off, c);
+        if (!udp_send(RMCP_U_VIDEO, pkt, hl + c, urgent)) break;   /* the queue is full: NACKs or the probe recover */
+        sent++;
+    }
+    return sent;
+}
+
 static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sb)
 {
     RDVideo *v = (__bridge RDVideo *)ref;
@@ -347,7 +509,9 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     size_t n = 0;
     bool key = true;
     uint8_t fl;
-    bool requeue = false, was_key = false;
+    bool requeue = false, was_key = false, discarded = false, udp = false;
+    int state = 0;                      /* 1: this frame is the first over UDP; 2: the first over TCP again */
+    uint32_t prev = RMCP_U_NO_PREV;
     if (status == noErr && sb && !(flags & kVTEncodeInfo_FrameDropped)) {
         CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false);
         if (att && CFArrayGetCount(att) > 0)
@@ -358,12 +522,33 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
     fl = v->_flags[frame % SLOTS] | (key ? RMCP_VF_KEY : 0) | (v->_req.codec == RMCP_CODEC_HEVC ? RMCP_VF_HEVC : 0);
     was_key = v->_key_pending && v->_key_frame == frame;
     if (was_key) v->_key_pending = false;
+    if (n && v->_udp_switch < 0 && !key) {  /* back to TCP: only from the keyframe on its way */
+        free(au);
+        au = NULL;
+        n = 0;
+        discarded = true;
+    }
     if (!n) {                           /* dropped: no acknowledgement will come */
-        v->_in_flight--;
-        v->_st_dropped++;
-        requeue = !(v->_flags[frame % SLOTS] & RMCP_VF_REFINE);   /* a new picture must still arrive */
+        [v releaseFrame:frame];
+        if (discarded) v->_st_discarded++;
+        else v->_st_dropped++;
+        requeue = !discarded && !(v->_flags[frame % SLOTS] & RMCP_VF_REFINE);   /* a new picture must still arrive */
     } else {
         double t = now_ms();
+        int s = (int)(frame % SLOTS);
+        if (v->_udp_switch > 0) {
+            v->_udp = true;
+            v->_udp_since = t;
+            state = 1;
+        } else if (v->_udp_switch < 0) {
+            v->_udp = false;
+            state = 2;
+        }
+        v->_udp_switch = 0;
+        udp = v->_udp;
+        prev = v->_have_sent ? v->_last_sent : RMCP_U_NO_PREV;   /* the first frame of a stream: none */
+        v->_have_sent = true;
+        v->_last_sent = frame;
         v->_last_bytes = (long)n;
         v->_sent_ms[frame % SLOTS] = t;
         v->_bytes[frame % SLOTS] = (long)n;
@@ -375,9 +560,31 @@ static void encoded(void *ref, void *frame_ref, OSStatus status, VTEncodeInfoFla
             v->_st_enc[v->_st_ne] = (float)(t - v->_submit_ms[frame % SLOTS]);
             v->_st_kb[v->_st_ne++] = (float)(n / 1024.0);
         }
+        if (udp && v->_live[s] && v->_slot_frame[s] == frame) {   /* kept for retransmission */
+            v->_au[s] = au;
+            v->_au_n[s] = (uint32_t)n;
+            v->_prev[s] = prev;
+            v->_fl[s] = fl;
+            v->_probe_ms[s] = 0;
+            au = NULL;
+        }
     }
     pthread_mutex_unlock(&v->_mx);
-    if (n) {
+    if (state) {                        /* over TCP, before the first frame on the new path */
+        uint8_t sm[16];
+        size_t sl = rmcp_put_udp_state(sm, sizeof sm, state == 1, frame);
+        if (sl) v->_send(v->_ctx, sm, sl);
+        rlog("video: frames over %s from frame %u", state == 1 ? "UDP" : "TCP", frame);
+    }
+    if (n && udp) {
+        double t0 = now_ms();
+        int s = (int)(frame % SLOTS);
+        pthread_mutex_lock(&v->_mx);
+        if (v->_live[s] && v->_slot_frame[s] == frame && v->_au[s])
+            udp_frags(v, s, 0, UINT32_MAX, false);
+        if (v->_st_nwr < ST_MAX) v->_st_wr[v->_st_nwr++] = (float)(now_ms() - t0);
+        pthread_mutex_unlock(&v->_mx);
+    } else if (n) {
         rmcp_video h = { frame, fl, (uint16_t)v->_w, (uint16_t)v->_h, (uint32_t)n, 0 };
         double t0 = now_ms();
         for (size_t off = 0; off < n;) {
@@ -524,10 +731,36 @@ static void pct(float *v, int n, float *p50, float *p90)
 {
     double t = now_ms();
     size_t cn;
+    const char *fail = NULL;
     [self refine:t];
     pthread_mutex_lock(&_mx);
     if (_expect_ms > 0 && t - _expect_ms > EXPECT_MAX_MS) _expect_ms = 0;   /* that input changed nothing */
+    if (_udp && _udp_switch == 0 && !_stopped) {
+        double heard = MAX(udp_last_rx_ms(), _udp_since), oldest = 0;
+        int os = -1;
+        for (int s = 0; s < SLOTS; s++)
+            if (_live[s] && _au[s] && _sent_ms[s] > 0 && (os < 0 || _sent_ms[s] < oldest)) {
+                oldest = _sent_ms[s];
+                os = s;
+            }
+        if (t - heard > UDP_SILENT_MS) {
+            fail = "no feedback from the client for 2 s";
+        } else if (os >= 0 && t - oldest > UDP_STUCK_MS) {
+            fail = "a frame unacknowledged for 3 s";
+        } else if (os >= 0 && t - MAX(oldest, _probe_ms[os]) > MAX(PROBE_MIN_MS, 3 * _base_rtt)) {
+            /* nothing acknowledged for a while: the frame's last fragment again, so that a lost
+               tail shows at the client (its feedback then names what is missing) */
+            udp_frags(self, os, rmcp_uvideo_count(_au_n[os]) - 1, 1, true);
+            _probe_ms[os] = t;
+            _st_probes++;
+        }
+    }
     pthread_mutex_unlock(&_mx);
+    if (fail) {
+        rlog("video: UDP: %s: back to TCP", fail);
+        udp_set_active(false);
+        [self leaveUdp];
+    }
     cn = cursor_poll(_cursor_msg, 9 + RMCP_MAX_CURSOR * RMCP_MAX_CURSOR * 4, _px_per_pt, _cursor_force);
     _cursor_force = false;
     if (cn) _send(_ctx, _cursor_msg, cn);
@@ -542,14 +775,19 @@ static void pct(float *v, int n, float *p50, float *p90)
         pct(_st_rtt, _st_nr, &r50, &r90);
         pct(_st_react, _st_nre, &re50, &re90);
         pct(_st_cap, _st_nc, &c50, &c90);
+        char u[128] = "";
+        if (_udp || _st_nacks || _st_probes || _st_discarded)
+            snprintf(u, sizeof u, "; %s: %ld NACK(s), %ld fragment(s) resent, %ld probe(s), %ld discarded",
+                     _udp ? "UDP" : "was UDP", _st_nacks, _st_resent, _st_probes, _st_discarded);
         if (_st_frames || _st_dropped)      /* a still screen writes nothing */
             rlog("video: %.1f fps (%ld refinements, %ld unchanged, %ld dropped), %.2f Mbit/s, target %d of %d kbit/s; "
                  "frame KB %.1f/%.1f; ms p50/p90: input->change %.0f/%.0f (%d), capture %.0f/%.0f, wait %.0f/%.0f, "
-                 "encode %.0f/%.0f, write %.0f/%.0f, ack %.0f/%.0f (base %.0f); CPU %.1f%%",
+                 "encode %.0f/%.0f, %s %.0f/%.0f, ack %.0f/%.0f (base %.0f); CPU %.1f%%%s",
                  _st_frames / s, _st_refines, _st_skipped, _st_dropped, _st_bytes * 8.0 / 1e6 / s, _kbps, _ceiling, kb50, kb90,
-                 re50, re90, _st_nre, c50, c90, w50, w90, e50, e90, wr50, wr90, r50, r90, _base_rtt,
-                 _st_cpu0 > 0 ? (cpu - _st_cpu0) / (t - _st_t0) * 100.0 : 0.0);
+                 re50, re90, _st_nre, c50, c90, w50, w90, e50, e90, _udp ? "queue" : "write", wr50, wr90, r50, r90, _base_rtt,
+                 _st_cpu0 > 0 ? (cpu - _st_cpu0) / (t - _st_t0) * 100.0 : 0.0, u);
         _st_frames = _st_bytes = _st_skipped = _st_refines = _st_dropped = 0;
+        _st_nacks = _st_resent = _st_probes = _st_discarded = 0;
         _st_nw = _st_ne = _st_nwr = _st_nr = _st_nre = _st_nc = 0;
         _st_t0 = t;
         _st_cpu0 = cpu;
@@ -720,58 +958,19 @@ video *video_start(const rmcp_start *req, video_send_fn send, void *ctx, uint8_t
 void video_ack(video *vv, uint32_t frame, uint32_t decode_us)
 {
     RDVideo *v = (__bridge RDVideo *)vv->objc;
-    double t = now_ms(), rtt;
-    bool change = false;
+    double t = now_ms();
+    int s = (int)(frame % SLOTS);
+    bool change;
     pthread_mutex_lock(&v->_mx);
     if (frame - v->_first_frame >= v->_next_frame - v->_first_frame) {   /* not of this stream */
         pthread_mutex_unlock(&v->_mx);
         return;
     }
-    if (v->_in_flight > 0) v->_in_flight--;
-    v->_in_bytes = MAX(0, v->_in_bytes - v->_bytes[frame % SLOTS]);
-    rtt = t - v->_sent_ms[frame % SLOTS] - decode_us / 1000.0;
-    if (v->_sent_ms[frame % SLOTS] > 0 && rtt > 0 && rtt < 30000) {
-        long bytes = v->_bytes[frame % SLOTS];
-        double ser, q;
-        if (v->_st_nr < ST_MAX) v->_st_rtt[v->_st_nr++] = (float)rtt;
-        /* the base round trip: the smallest delay, re-measured every 10 s (the path may change) */
-        if (v->_base_rtt <= 0 || rtt < v->_base_rtt) v->_base_rtt = rtt;
-        if (v->_win_min <= 0 || rtt < v->_win_min) v->_win_min = rtt;
-        if (t - v->_base_reset_ms > BASE_WINDOW_MS) {
-            v->_base_rtt = v->_win_min;
-            v->_win_min = 0;
-            v->_base_reset_ms = t;
-        }
-        /* queueing: what is left after the base round trip and the frame's own transmission at the
-           target (kbit/s are bits per millisecond). A still screen sends nothing and changes nothing. */
-        ser = bytes * 8.0 / MAX(1, v->_kbps);
-        q = MAX(0.0, rtt - v->_base_rtt - ser);
-        v->_q_sum += q;
-        v->_q_max = MAX(v->_q_max, q);
-        v->_q_n++;
-        if (!(v->_flags[frame % SLOTS] & RMCP_VF_REFINE)) v->_moving++;
+    if (v->_live[s] && v->_slot_frame[s] == frame) {
+        [v measure:s decode:decode_us at:t];
+        [v releaseSlot:s];
     }
-    if (t - v->_rtt_window_t0 >= 1000 && v->_q_n > 0) {
-        double avg = v->_q_sum / v->_q_n;
-        int old = v->_kbps;
-        if (avg > QUEUE_SEVERE_MS) {                       /* the uplink is far behind */
-            v->_kbps = MAX(MIN_KBPS, v->_kbps * 6 / 10);
-            v->_calm_since = t;
-        } else if (avg > QUEUE_HIGH_MS) {
-            v->_kbps = MAX(MIN_KBPS, v->_kbps * 8 / 10);
-            v->_calm_since = t;
-        } else if (avg < QUEUE_LOW_MS && v->_moving >= 6 && t - v->_calm_since > 2000 && v->_kbps < v->_ceiling) {
-            /* only while the screen moves: a still screen proves nothing about the link */
-            v->_kbps = MIN(v->_ceiling, v->_kbps + MAX(100, v->_kbps / 10));
-        }
-        change = v->_kbps != old;
-        if (change)
-            rlog("video: target %d -> %d kbit/s (queue %.0f ms avg / %.0f max, base %.0f ms, %d moving frames)", old, v->_kbps,
-                 avg, v->_q_max, v->_base_rtt, v->_moving);
-        v->_q_sum = v->_q_max = 0;
-        v->_q_n = v->_moving = 0;
-        v->_rtt_window_t0 = t;
-    }
+    change = [v retarget:t];
     pthread_mutex_unlock(&v->_mx);
     if (change) [v applyBitrate];
     dispatch_async(v.queue, ^{ [v pump]; });
@@ -780,13 +979,29 @@ void video_ack(video *vv, uint32_t frame, uint32_t decode_us)
 void video_keyframe(video *vv)
 {
     RDVideo *v = (__bridge RDVideo *)vv->objc;
+    bool udp;
     pthread_mutex_lock(&v->_mx);
+    if (v->_udp && v->_udp_switch == 0) {
+        /* a keyframe already on its way over UDP is recovered by NACKs: a new one would only
+           throw it away (the queue is emptied below) and start over */
+        bool key_out = v->_key_pending;
+        for (int s = 0; s < SLOTS && !key_out; s++) key_out = v->_live[s] && v->_au[s] && (v->_fl[s] & RMCP_VF_KEY);
+        if (key_out) {
+            pthread_mutex_unlock(&v->_mx);
+            return;
+        }
+    }
     v->_want_key = true;
     if (!v->_pending && v->_last) {                  /* a keyframe even on a still screen */
         v->_pending = CVPixelBufferRetain(v->_last);
         v->_pending_ms = now_ms();
     }
+    /* over UDP the client asks when it has given up on a frame and waits for a keyframe: what is in
+       flight is of no use to it any more, and the keyframe should not wait behind it */
+    udp = v->_udp;
+    if (udp) [v releaseSent];
     pthread_mutex_unlock(&v->_mx);
+    if (udp) udp_flush();
     dispatch_async(v.queue, ^{ [v pump]; });
 }
 
@@ -829,8 +1044,60 @@ void video_stop(video *vv)
         if (v->_last) CVPixelBufferRelease(v->_last);
         v->_pending = v->_last = NULL;
     });
+    pthread_mutex_lock(&v->_mx);
+    for (int s = 0; s < SLOTS; s++) [v releaseSlot:s];
+    if (v->_udp) udp_flush();               /* this stream's fragments still queued are of no use */
+    pthread_mutex_unlock(&v->_mx);
     free(v->_hash);
     free(v->_chunk);
     free(v->_cursor_msg);
     rlog("video: stopped");
+}
+
+void video_transport(video *vv, bool on)
+{
+    RDVideo *v = (__bridge RDVideo *)vv->objc;
+    if (!on) {
+        [v leaveUdp];
+        return;
+    }
+    pthread_mutex_lock(&v->_mx);
+    v->_udp_switch = v->_udp ? 0 : 1;       /* from the next frame: no keyframe needed, `prev` links it */
+    pthread_mutex_unlock(&v->_mx);
+    [v applyBitrate];                       /* the pacer's rate */
+}
+
+void video_udp_feedback(video *vv, const uint8_t *m, size_t n)
+{
+    RDVideo *v = (__bridge RDVideo *)vv->objc;
+    rmcp_ufeedback fb;
+    double t = now_ms();
+    bool change, freed = false;
+    if (!rmcp_get_ufeedback(m, n, &fb)) return;
+    pthread_mutex_lock(&v->_mx);
+    if (v->_stopped) {
+        pthread_mutex_unlock(&v->_mx);
+        return;
+    }
+    /* cumulative: every frame up to `done` is decoded, or given up by the client (it waits for a
+       keyframe then); the round trip is measured on `done` alone, and only when the client says it
+       decoded it just now (DECODED), not on the repeats it sends to keep the path alive */
+    if ((fb.flags & RMCP_FB_DONE) && fb.done - v->_first_frame < v->_next_frame - v->_first_frame) {
+        for (int s = 0; s < SLOTS; s++) {
+            if (!v->_live[s] || v->_sent_ms[s] <= 0 || (int32_t)(v->_slot_frame[s] - fb.done) > 0) continue;
+            if (v->_slot_frame[s] == fb.done && (fb.flags & RMCP_FB_DECODED)) [v measure:s decode:fb.decode_us at:t];
+            [v releaseSlot:s];
+            freed = true;
+        }
+    }
+    for (int i = 0; i < fb.n; i++) {            /* missing fragments: sent again, before anything queued */
+        int s = (int)(fb.r[i].frame % SLOTS);
+        if (!v->_live[s] || v->_slot_frame[s] != fb.r[i].frame || !v->_au[s]) continue;
+        v->_st_nacks++;
+        v->_st_resent += udp_frags(v, s, fb.r[i].first, fb.r[i].count == RMCP_FB_ALL ? UINT32_MAX : fb.r[i].count, true);
+    }
+    change = [v retarget:t];
+    pthread_mutex_unlock(&v->_mx);
+    if (change) [v applyBitrate];
+    if (freed) dispatch_async(v.queue, ^{ [v pump]; });
 }

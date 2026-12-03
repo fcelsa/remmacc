@@ -37,4 +37,18 @@ void srvlink_set_timeout(srv_conn *l, int ms);       /* 0 = none */
 void srvlink_abort(srv_conn *l);
 void srvlink_close(srv_conn *l);
 
+/*
+ * The UDP channel of a session (docs/UDP_TRANSPORT.md): a datagram socket connected to the
+ * session's server address at the port it offered, with keys from this connection's handshake.
+ * Only datagrams that verify (session id, replay window, AES-GCM) are returned. srvlink_udp_recv
+ * on one thread; srvlink_udp_send from any thread; srvlink_udp_close after both are done.
+ */
+typedef struct srv_udp srv_udp;
+srv_udp *srvlink_udp_open(srv_conn *l, uint16_t port, char *err, size_t errlen);
+bool srvlink_udp_send(srv_udp *u, uint8_t type, const uint8_t *pt, size_t n);
+/* 1: a verified datagram; 0: nothing within timeout_ms (or one that did not verify); -1: error */
+int srvlink_udp_recv(srv_udp *u, int timeout_ms, uint8_t *type, uint8_t *pt, size_t *n);
+long srvlink_udp_refused(srv_udp *u);               /* datagrams that did not verify */
+void srvlink_udp_close(srv_udp *u);
+
 #endif

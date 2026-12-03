@@ -91,6 +91,7 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
 | *Capture system keys* (bar) | Win, Alt+Tab, Alt+Esc and Ctrl+Esc go to the Mac |
 | *Wheel speed* (⋯) | 40/120/240/480 points per notch (Apple precise scrolling 0x17) |
 | *Image quality* (⋯, with the server) | *Veloce* / *Bilanciata* (default) / *Migliore*: the bitrate ceiling for the picture (600 / 1000 / 1700 kbit/s per megapixel; 2.2 / 3.7 / 6.3 Mbit/s at 2560x1440). The frame rate is the server's: there is no choice any more (2026-12-02; Screen Sharing keeps 30 at most) |
+| *Video transport* (⋯, with the server) | *Automatico* (default): the video over UDP on port 5960 when it passes both ways, back to TCP if it stops; the session, input and the rest stay on TCP. *Solo TCP*: never UDP. Screen Sharing is TCP only either way ([docs/UDP_TRANSPORT.md](docs/UDP_TRANSPORT.md)) |
 | *Pointer first during animations* (⋯) | focus mode, see below; on by default, `--no-focus` turns it off |
 | *What you type first* (⋯, experimental) | input first, see below; off by default, `--input-first` turns it on |
 
@@ -276,4 +277,4 @@ Tested live on two Macs: a Mac mini M4 with two displays and a Mac mini M1. All 
 - **The remmacc server** (2026-11-27): video, input and cursor work live over Tailscale; input -> new picture p50 117 ms. The code was audited and cleaned on 2026-11-28: plain VNC, CopyRect and the probe tools were removed.
 - **Step 1d** (tested 2026-11-28): Screen Sharing at the lock screen and the server again after the unlock, display changes, retries of a lost server session, HEVC with an automatic fallback to H.264.
 - **Step 3** (2026-11-28, awaiting the Mac build and its test): clipboard through the server (formatted text, images up to 1 MB), the Mac's audio on the PC (AAC, the Mac silent by default), file transfer in a two-panel window. See [docs/SERVER_STEP3.md](docs/SERVER_STEP3.md).
-- **Next**: step 4, screenshots and screen recording on the client; then installation and signing, then the security audit ([docs/SERVER.md](docs/SERVER.md), Plan). Virtual displays are dropped for now.
+- **Next**: step 4, screenshots and screen recording on the client; then installation and signing, then the security audit ([docs/SERVER.md](docs/SERVER.md), Plan). Virtual displays are dropped for good (2026-12-03, [docs/VIRTUAL_DISPLAY.md](docs/VIRTUAL_DISPLAY.md)): the work moves to WAN optimisation.

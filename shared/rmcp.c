@@ -875,6 +875,212 @@ void rmcp_long_term_psk(const uint8_t handshake_hash[32], uint8_t psk[32])
     nc_wipe(unused, sizeof unused);
 }
 
+/* ---------- UDP media channel (docs/UDP_TRANSPORT.md) ---------- */
+
+void rmcp_udp_keys_derive(const uint8_t handshake_hash[32], rmcp_udp_keys *k)
+{
+    static const char info[] = "remmacc rmcp/1 udp";
+    uint8_t third[32];
+    noise_hkdf(handshake_hash, (const uint8_t *)info, sizeof info - 1, 3, k->c2s, k->s2c, third);
+    k->id = 0;
+    for (int i = 0; i < 8; i++) k->id = k->id << 8 | third[i];
+    nc_wipe(third, sizeof third);
+}
+
+static void udp_hdr(uint8_t out[RMCP_UDP_HDR], uint8_t type, uint64_t id, uint64_t counter)
+{
+    out[0] = type;
+    for (int i = 0; i < 8; i++) {
+        out[1 + i] = (uint8_t)(id >> (56 - 8 * i));
+        out[9 + i] = (uint8_t)(counter >> (56 - 8 * i));
+    }
+}
+
+static void udp_nonce(uint64_t counter, uint8_t nonce[12])
+{
+    memset(nonce, 0, 4);
+    for (int i = 0; i < 8; i++) nonce[4 + i] = (uint8_t)(counter >> (56 - 8 * i));
+}
+
+size_t rmcp_udp_seal(const uint8_t key[32], uint8_t type, uint64_t id, uint64_t counter, const uint8_t *pt, size_t len,
+                     uint8_t *out)
+{
+    uint8_t nonce[12];
+    if (len > RMCP_UDP_MAX_PT || counter == UINT64_MAX) return 0;
+    udp_hdr(out, type, id, counter);
+    udp_nonce(counter, nonce);
+    if (!nc_aesgcm_seal(key, nonce, out, RMCP_UDP_HDR, pt, len, out + RMCP_UDP_HDR)) return 0;
+    return RMCP_UDP_HDR + len + NOISE_TAG;
+}
+
+bool rmcp_udp_peek(const uint8_t *d, size_t n, uint8_t *type, uint64_t *id, uint64_t *counter)
+{
+    if (n < RMCP_UDP_HDR + NOISE_TAG || n > RMCP_UDP_MAX) return false;
+    *type = d[0];
+    *id = *counter = 0;
+    for (int i = 0; i < 8; i++) {
+        *id = *id << 8 | d[1 + i];
+        *counter = *counter << 8 | d[9 + i];
+    }
+    return *type >= RMCP_U_HELLO && *type <= RMCP_U_PING && *counter != UINT64_MAX;
+}
+
+bool rmcp_udp_open(const uint8_t key[32], const uint8_t *d, size_t n, uint8_t *pt, size_t *len)
+{
+    uint8_t nonce[12], type;
+    uint64_t id, counter;
+    if (!rmcp_udp_peek(d, n, &type, &id, &counter)) return false;
+    udp_nonce(counter, nonce);
+    if (!nc_aesgcm_open(key, nonce, d, RMCP_UDP_HDR, d + RMCP_UDP_HDR, n - RMCP_UDP_HDR, pt)) return false;
+    *len = n - RMCP_UDP_HDR - NOISE_TAG;
+    return true;
+}
+
+bool rmcp_replay_check(const rmcp_replay *w, uint64_t counter)
+{
+    uint64_t off;
+    if (counter == UINT64_MAX) return false;
+    if (!w->any || counter > w->top) return true;
+    off = w->top - counter;
+    if (off >= RMCP_REPLAY_WINDOW) return false;                 /* too old to tell: refused */
+    return !(w->bits[off / 64] >> (off % 64) & 1);
+}
+
+void rmcp_replay_accept(rmcp_replay *w, uint64_t counter)
+{
+    enum { WORDS = RMCP_REPLAY_WINDOW / 64 };
+    if (!w->any || counter > w->top) {
+        uint64_t d = w->any ? counter - w->top : RMCP_REPLAY_WINDOW;
+        if (d >= RMCP_REPLAY_WINDOW) {
+            memset(w->bits, 0, sizeof w->bits);
+        } else {                       /* every offset grows by d: bits move up */
+            int ws = (int)(d / 64), bs = (int)(d % 64);
+            for (int i = WORDS - 1; i >= 0; i--) {
+                int src = i - ws;
+                uint64_t v = 0;
+                if (src >= 0) {
+                    v = w->bits[src] << bs;
+                    if (bs && src > 0) v |= w->bits[src - 1] >> (64 - bs);
+                }
+                w->bits[i] = v;
+            }
+        }
+        w->any = true;
+        w->top = counter;
+        w->bits[0] |= 1;
+    } else {
+        uint64_t off = w->top - counter;
+        if (off < RMCP_REPLAY_WINDOW) w->bits[off / 64] |= 1ULL << (off % 64);
+    }
+}
+
+size_t rmcp_put_uvideo_hdr(uint8_t *out, size_t cap, const rmcp_uvideo *v)
+{
+    wr w = { out, 0, cap, true };
+    w32(&w, v->frame);
+    w32(&w, v->prev);
+    w8(&w, v->flags);
+    w16(&w, v->w);
+    w16(&w, v->h);
+    w32(&w, v->total);
+    w16(&w, v->index);
+    w16(&w, v->count);
+    return w.ok ? w.n : 0;
+}
+
+bool rmcp_get_uvideo(const uint8_t *m, size_t n, rmcp_uvideo *v, const uint8_t **frag, size_t *frag_len)
+{
+    rd r = { m, n, 0, true };
+    size_t want;
+    v->frame = r32(&r);
+    v->prev = r32(&r);
+    v->flags = r8(&r);
+    v->w = r16(&r);
+    v->h = r16(&r);
+    v->total = r32(&r);
+    v->index = r16(&r);
+    v->count = r16(&r);
+    if (!r.ok || r.pos != RMCP_U_VIDEO_HDR) return false;
+    if (v->total == 0 || v->total > RMCP_MAX_FRAME || v->w < 16 || v->h < 16 ||
+        v->flags > (RMCP_VF_KEY | RMCP_VF_REFINE | RMCP_VF_HEVC) || v->count != rmcp_uvideo_count(v->total) ||
+        v->index >= v->count)
+        return false;
+    want = v->index + 1u < v->count ? RMCP_U_FRAG : v->total - (size_t)RMCP_U_FRAG * (v->count - 1u);
+    if (n - RMCP_U_VIDEO_HDR != want) return false;
+    *frag = m + RMCP_U_VIDEO_HDR;
+    *frag_len = want;
+    return true;
+}
+
+size_t rmcp_put_ufeedback(uint8_t *out, size_t cap, const rmcp_ufeedback *f)
+{
+    wr w = { out, 0, cap, true };
+    if (f->n < 0 || f->n > RMCP_FB_MAX_RANGES) return 0;
+    w8(&w, f->flags);
+    w32(&w, f->done);
+    w32(&w, f->decode_us);
+    w8(&w, (uint8_t)f->n);
+    for (int i = 0; i < f->n; i++) {
+        w32(&w, f->r[i].frame);
+        w16(&w, f->r[i].first);
+        w16(&w, f->r[i].count);
+    }
+    return w.ok ? w.n : 0;
+}
+
+bool rmcp_get_ufeedback(const uint8_t *m, size_t n, rmcp_ufeedback *f)
+{
+    rd r = { m, n, 0, true };
+    f->flags = r8(&r);
+    f->done = r32(&r);
+    f->decode_us = r32(&r);
+    f->n = r8(&r);
+    if (!r.ok || f->n > RMCP_FB_MAX_RANGES || (f->flags & ~(RMCP_FB_DONE | RMCP_FB_DECODED))) return false;
+    for (int i = 0; i < f->n; i++) {
+        f->r[i].frame = r32(&r);
+        f->r[i].first = r16(&r);
+        f->r[i].count = r16(&r);
+        if (f->r[i].count == 0) r.ok = false;
+    }
+    return r.ok && r.pos == n;
+}
+
+size_t rmcp_put_udp_offer(uint8_t *out, size_t cap, uint16_t port)
+{
+    wr w = { out, 0, cap, true };
+    w8(&w, RMCP_UDP_OFFER);
+    w16(&w, port);
+    return w.ok ? w.n : 0;
+}
+
+bool rmcp_get_udp_offer(const uint8_t *m, size_t n, uint16_t *port)
+{
+    rd r = { m, n, 0, true };
+    if (r8(&r) != RMCP_UDP_OFFER) return false;
+    *port = r16(&r);
+    return r.ok && r.pos == n && *port != 0;
+}
+
+size_t rmcp_put_udp_state(uint8_t *out, size_t cap, bool on, uint32_t frame)
+{
+    wr w = { out, 0, cap, true };
+    w8(&w, RMCP_UDP_STATE);
+    w8(&w, on ? 1 : 0);
+    w32(&w, frame);
+    return w.ok ? w.n : 0;
+}
+
+bool rmcp_get_udp_state(const uint8_t *m, size_t n, bool *on, uint32_t *frame)
+{
+    rd r = { m, n, 0, true };
+    uint8_t o;
+    if (r8(&r) != RMCP_UDP_STATE) return false;
+    o = r8(&r);
+    *frame = r32(&r);
+    *on = o == 1;
+    return r.ok && r.pos == n && o <= 1;
+}
+
 /* ---------- self-test: round trips and truncations ---------- */
 
 int rmcp_selftest(void (*report)(const char *msg))
@@ -1115,6 +1321,101 @@ int rmcp_selftest(void (*report)(const char *msg))
         n = rmcp_put_files_hello(buf, sizeof buf, "PC");
         T(n && rmcp_get_files_hello(buf, n, &ver, name) && ver == RMCP_VERSION && !rmcp_get_hello(buf, n, &ver, name),
           "rmcp files hello is not a session hello");
+    }
+    {   /* UDP media channel */
+        uint8_t hash[32], dg[RMCP_UDP_MAX], pt[RMCP_UDP_MAX], frag[RMCP_U_FRAG];
+        rmcp_udp_keys k, k2;
+        rmcp_replay w;
+        rmcp_uvideo uv, uv2;
+        rmcp_ufeedback fb, fb2;
+        const uint8_t *fp;
+        size_t fl, pl;
+        uint8_t ty;
+        uint64_t id, ctr;
+        uint16_t port;
+        bool on;
+        uint32_t fr;
+        for (int i = 0; i < 32; i++) hash[i] = (uint8_t)(i * 7 + 1);
+        rmcp_udp_keys_derive(hash, &k);
+        rmcp_udp_keys_derive(hash, &k2);
+        T(!memcmp(&k, &k2, sizeof k) && memcmp(k.c2s, k.s2c, 32) && k.id != 0, "rmcp udp keys: deterministic, one per direction");
+        rmcp_long_term_psk(hash, p2);
+        T(memcmp(p2, k.c2s, 32) && memcmp(p2, k.s2c, 32), "rmcp udp keys differ from the long-term psk");
+        memset(pt, 0x33, 100);
+        n = rmcp_udp_seal(k.s2c, RMCP_U_VIDEO, k.id, 5, pt, 100, dg);
+        T(n == RMCP_UDP_HDR + 100 + NOISE_TAG && rmcp_udp_peek(dg, n, &ty, &id, &ctr) && ty == RMCP_U_VIDEO && id == k.id && ctr == 5,
+          "rmcp udp seal and peek");
+        memset(pt, 0, sizeof pt);
+        T(rmcp_udp_open(k.s2c, dg, n, pt, &pl) && pl == 100 && pt[0] == 0x33 && pt[99] == 0x33, "rmcp udp open");
+        T(!rmcp_udp_open(k.c2s, dg, n, pt, &pl), "rmcp udp: the other direction's key fails");
+        dg[10] ^= 1;                   /* the counter is authenticated */
+        T(!rmcp_udp_open(k.s2c, dg, n, pt, &pl), "rmcp udp: a changed header fails");
+        dg[10] ^= 1;
+        dg[n - 1] ^= 1;
+        T(!rmcp_udp_open(k.s2c, dg, n, pt, &pl), "rmcp udp: a changed tag fails");
+        T(!rmcp_udp_seal(k.s2c, RMCP_U_VIDEO, k.id, 1, pt, RMCP_UDP_MAX_PT + 1, dg), "rmcp udp: oversized plaintext refused");
+        T(rmcp_udp_seal(k.s2c, RMCP_U_VIDEO, k.id, 1, pt, RMCP_UDP_MAX_PT, dg) == RMCP_UDP_MAX, "rmcp udp: the largest datagram");
+        T(!rmcp_udp_peek(dg, RMCP_UDP_HDR + NOISE_TAG - 1, &ty, &id, &ctr), "rmcp udp: short datagram refused");
+        dg[0] = 9;
+        T(!rmcp_udp_peek(dg, RMCP_UDP_MAX, &ty, &id, &ctr), "rmcp udp: unknown type refused");
+        memset(&w, 0, sizeof w);
+        T(rmcp_replay_check(&w, 0), "rmcp replay: first counter");
+        rmcp_replay_accept(&w, 0);
+        T(!rmcp_replay_check(&w, 0) && rmcp_replay_check(&w, 1), "rmcp replay: repeat refused, next accepted");
+        rmcp_replay_accept(&w, 100);
+        T(rmcp_replay_check(&w, 50) && !rmcp_replay_check(&w, 100) && !rmcp_replay_check(&w, 0), "rmcp replay: a gap stays open");
+        rmcp_replay_accept(&w, 50);
+        T(!rmcp_replay_check(&w, 50) && rmcp_replay_check(&w, 51), "rmcp replay: late packet once");
+        rmcp_replay_accept(&w, 100 + 130);
+        T(!rmcp_replay_check(&w, 50) && !rmcp_replay_check(&w, 100) && rmcp_replay_check(&w, 99) && rmcp_replay_check(&w, 229),
+          "rmcp replay: bits move across words");
+        rmcp_replay_accept(&w, 230 + RMCP_REPLAY_WINDOW);
+        T(!rmcp_replay_check(&w, 230) && rmcp_replay_check(&w, 231 + RMCP_REPLAY_WINDOW) &&
+          rmcp_replay_check(&w, 231 + RMCP_REPLAY_WINDOW - 2) && !rmcp_replay_check(&w, UINT64_MAX),
+          "rmcp replay: too old refused after a big jump");
+        uv = (rmcp_uvideo){ 9, 8, RMCP_VF_HEVC, 2560, 1440, RMCP_U_FRAG * 2 + 10, 2, 3 };
+        n = rmcp_put_uvideo_hdr(pt, sizeof pt, &uv);
+        memset(frag, 1, sizeof frag);
+        memcpy(pt + n, frag, 10);
+        T(n == RMCP_U_VIDEO_HDR && rmcp_get_uvideo(pt, n + 10, &uv2, &fp, &fl) && fl == 10 && uv2.frame == 9 && uv2.prev == 8 &&
+          uv2.index == 2 && uv2.count == 3 && uv2.total == uv.total && uv2.w == 2560, "rmcp uvideo: last fragment");
+        T(!rmcp_get_uvideo(pt, n + 11, &uv2, &fp, &fl), "rmcp uvideo: wrong last fragment length refused");
+        uv.index = 0;
+        n = rmcp_put_uvideo_hdr(pt, sizeof pt, &uv);
+        memcpy(pt + n, frag, RMCP_U_FRAG);
+        T(rmcp_get_uvideo(pt, n + RMCP_U_FRAG, &uv2, &fp, &fl) && fl == RMCP_U_FRAG && n + RMCP_U_FRAG == RMCP_UDP_MAX_PT,
+          "rmcp uvideo: full fragment fits one datagram");
+        uv.count = 4;
+        n = rmcp_put_uvideo_hdr(pt, sizeof pt, &uv);
+        T(!rmcp_get_uvideo(pt, n + RMCP_U_FRAG, &uv2, &fp, &fl), "rmcp uvideo: inconsistent count refused");
+        uv.count = 3; uv.index = 3;
+        n = rmcp_put_uvideo_hdr(pt, sizeof pt, &uv);
+        T(!rmcp_get_uvideo(pt, n + 10, &uv2, &fp, &fl), "rmcp uvideo: index past the count refused");
+        uv.index = 0; uv.total = RMCP_MAX_FRAME + 1; uv.count = rmcp_uvideo_count(uv.total);
+        n = rmcp_put_uvideo_hdr(pt, sizeof pt, &uv);
+        T(!rmcp_get_uvideo(pt, n + RMCP_U_FRAG, &uv2, &fp, &fl), "rmcp uvideo: oversized frame refused");
+        memset(&fb, 0, sizeof fb);
+        fb.flags = RMCP_FB_DONE | RMCP_FB_DECODED;
+        fb.done = 1000;
+        fb.decode_us = 700;
+        fb.n = 2;
+        fb.r[0].frame = 1001; fb.r[0].first = 3; fb.r[0].count = 2;
+        fb.r[1].frame = 1002; fb.r[1].first = 0; fb.r[1].count = RMCP_FB_ALL;
+        n = rmcp_put_ufeedback(pt, sizeof pt, &fb);
+        T(n == 10 + 2 * 8 && rmcp_get_ufeedback(pt, n, &fb2) && fb2.done == 1000 && fb2.decode_us == 700 && fb2.n == 2 &&
+          fb2.r[1].count == RMCP_FB_ALL && fb2.r[0].first == 3, "rmcp feedback round trip");
+        for (size_t kk = 0; kk < n; kk++) T(!rmcp_get_ufeedback(pt, kk, &fb2), "rmcp feedback truncated");
+        pt[0] = 4;
+        T(!rmcp_get_ufeedback(pt, n, &fb2), "rmcp feedback: unknown flag refused");
+        fb.n = RMCP_FB_MAX_RANGES;
+        n = rmcp_put_ufeedback(pt, sizeof pt, &fb);
+        T(n && n <= RMCP_UDP_MAX_PT, "rmcp feedback: the most ranges fit one datagram");
+        n = rmcp_put_udp_offer(buf, sizeof buf, RMCP_PORT);
+        T(n == 3 && rmcp_get_udp_offer(buf, n, &port) && port == RMCP_PORT, "rmcp udp offer round trip");
+        n = rmcp_put_udp_state(buf, sizeof buf, true, 77);
+        T(n == 6 && rmcp_get_udp_state(buf, n, &on, &fr) && on && fr == 77, "rmcp udp state round trip");
+        buf[1] = 2;
+        T(!rmcp_get_udp_state(buf, n, &on, &fr), "rmcp udp state: bad flag refused");
     }
 #undef T
     return bad;
