@@ -54,7 +54,7 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
   - **Turning it off.** ⋯ *Usa il server remmacc (immagine e input)* turns it off. *Dimentica il server remmacc* removes the pairing.
 
 **Interface.** There is no Windows menu, toolbar or status bar: everything is drawn in Direct3D in the same dark style (`canvas.c`), as layers over the remote picture.
-- **Full screen at the real size** (2026-12-02): the Mac's display is shown at most 1:1, centred, never enlarged (a 1920x1200 display on a 2560x1440 monitor stays 1920x1200); a display bigger than the monitor is fitted.
+- **The real size, never enlarged** (full screen 2026-12-02, window 2026-12-03): the Mac's display is shown at most 1:1, centred (a 1920x1200 display on a 2560x1440 monitor stays 1920x1200); a display bigger than the area is fitted. The windowed bar has a button (and the ⋯ menu an entry) that sizes the window to the Mac's display and centres it on its monitor, within the work area.
 - **The bar.** In a window it is docked at the top, above the picture. In full screen the same full-width bar slides down from the top edge (below).
   - Left: a dot for the connection quality, then the host, updates/s and Mbit/s ("· area pointer" in focus mode), messages (connecting, connected again…) for 5 s, or the name of the hovered button.
     - The dot comes from flow control: **green** while the pacing interval stays within 1.5× the frame time at the chosen fps, **amber** up to 4× ("rete lenta"), **red** above that or while reconnecting ("rete molto lenta"). Auto or a stronger reduction usually brings it back to green.
@@ -73,7 +73,7 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
   - toggles: reduce the picture on a slow link, pointer first during animations, what you type first (experimental), full-screen bar from the top edge, **full screen as soon as connected**;
   - **PC monitor for full screen** (when there is more than one): where the window is, or a given monitor (remembered by its device name);
   - send Force Quit, Command+Q, Lock screen;
-  - window at real size (1:1), screenshot of the Mac;
+  - window at the size of the Mac's display (centred), screenshot of the Mac;
   - the remmacc server: pair (string from the clipboard), use it for picture and input, forget it;
   - about, exit.
   - `Esc` or a click outside closes it.

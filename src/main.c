@@ -439,10 +439,10 @@ static void compute_dst(void)
         g.dst.h = vh;
         g.dst.w = (int)((long long)pw * vh / ph);
     }
-    if (g.fullscreen) {
-        /* Full screen shows the Mac's display at its real size, never enlarged (user, 2026-12-02: a
-           1920x1200 display on a bigger monitor stays 1920x1200, centred). A display bigger than the
-           monitor is still fitted. */
+    {
+        /* The Mac's display at most at its real size, never enlarged, centred: in full screen
+           (user, 2026-12-02: a 1920x1200 display on a bigger monitor stays 1920x1200) and in a
+           window (2026-12-03). A display bigger than the area is still fitted. */
         double nw, nh, k;
         if (shown_native(&nw, &nh) && (k = MIN(nw / g.dst.w, nh / g.dst.h)) < 1.0) {
             g.dst.w = MAX(1, (int)(g.dst.w * k + 0.5));
@@ -614,6 +614,7 @@ static const fsbar_item k_dock_items[] = {         /* windowed: docked at the to
     { ID_SEND_MISSION, FSBAR_ICON, L"", L"Invia Control+Su (Mission Control)", false },
     { ID_REFRESH, FSBAR_ICON, L"", L"Aggiorna schermo", false },
     { 0, FSBAR_SEP, NULL, NULL, false },
+    { ID_FIT_WINDOW, FSBAR_ICON, L"\xE9A6", L"Finestra alla dimensione dello schermo del Mac, centrata", false },
     { ID_FULLSCREEN, FSBAR_ICON, L"", L"Schermo intero (Ctrl+Alt+Invio)", false },
     { ID_DISCONNECT, FSBAR_ICON, L"", L"Disconnetti", true },
 };
@@ -1319,6 +1320,7 @@ static void bar_sync(void)
         fsbar_set_enabled(b, ID_SEND_CMD_SPACE, g.connected && !g.view_only);
         fsbar_set_enabled(b, ID_SEND_MISSION, g.connected && !g.view_only);
         fsbar_set_enabled(b, ID_REFRESH, g.connected);
+        fsbar_set_enabled(b, ID_FIT_WINDOW, g.connected);
         fsbar_set_enabled(b, ID_FILES, g.connected && g.srv_ok && g.srv_level >= RMCP_LEVEL_STEP3);
         fsbar_set_checked(b, ID_FILES, fx_visible());
         fsbar_set_enabled(b, ID_SHOT, g.connected && !fx_visible());
@@ -1404,7 +1406,7 @@ static void pop_build(void)
     }
     menu_sep(m);
     menu_chips(m, L"Invia al Mac", send_ids, send_l, 3, -1, g.connected && !g.view_only);
-    if (!g.fullscreen) menu_action(m, ID_FIT_WINDOW, L"Finestra a dimensione reale (1:1)", NULL, g.connected);
+    if (!g.fullscreen) menu_action(m, ID_FIT_WINDOW, L"Finestra alla dimensione del Mac (centrata)", NULL, g.connected);
     menu_action(m, ID_SHOT, L"Screenshot del Mac", L"Ctrl+Alt+S", g.connected && !fx_visible());
     menu_sep(m);
     {
@@ -1594,25 +1596,30 @@ static void set_fullscreen(bool on)
     InvalidateRect(g.view, NULL, FALSE);
 }
 
-/* Resize the window so the remote screen is shown 1:1 under the bar (capped to the work area). */
+/*
+ * The window at the Mac display's real size, centred on its monitor (the bar's button and the ⋯ menu;
+ * user, 2026-12-03). A display as big as the monitor or bigger gets the whole work area, and the
+ * picture is then reduced to fit.
+ */
 static void fit_window(void)
 {
     RECT wr, vr;
     MONITORINFO mi = { sizeof mi };
-    int extra_w, extra_h, w, h, pw = g.fb_w, ph = g.fb_h;
+    int extra_w, extra_h, w, h, mw, mh, pw = g.fb_w, ph = g.fb_h;
     double nw, nh;
-    if (video_shown() && shown_native(&nw, &nh)) { pw = (int)nw; ph = (int)nh; }   /* the display, not Screen Sharing's x0.25 */
-    if (g.fullscreen || pw <= 0) return;
+    if (shown_native(&nw, &nh)) { pw = (int)nw; ph = (int)nh; }   /* the display, not a scaled picture */
+    if (g.fullscreen || pw <= 0 || ph <= 0) return;
     if (IsZoomed(g.main)) ShowWindow(g.main, SW_RESTORE);
     GetWindowRect(g.main, &wr);
     GetClientRect(g.view, &vr);
     extra_w = (wr.right - wr.left) - vr.right;
     extra_h = (wr.bottom - wr.top) - vr.bottom + dock_height();
     GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST), &mi);
-    w = MIN(pw + extra_w, (int)(mi.rcWork.right - mi.rcWork.left));
-    h = MIN(ph + extra_h, (int)(mi.rcWork.bottom - mi.rcWork.top));
-    SetWindowPos(g.main, NULL, MAX(mi.rcWork.left, wr.left), MAX(mi.rcWork.top, wr.top), w, h,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
+    mw = (int)(mi.rcWork.right - mi.rcWork.left);
+    mh = (int)(mi.rcWork.bottom - mi.rcWork.top);
+    w = MIN(pw + extra_w, mw);
+    h = MIN(ph + extra_h, mh);
+    SetWindowPos(g.main, NULL, mi.rcWork.left + (mw - w) / 2, mi.rcWork.top + (mh - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 /* ------------------------------------------------------------------ */
