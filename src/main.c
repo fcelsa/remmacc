@@ -16,6 +16,7 @@
 #include "srv_session.h"
 #include "filexfer.h"
 #include "shot.h"
+#include "rec.h"
 #include <objbase.h>
 #include <shellapi.h>
 #include <math.h>
@@ -39,6 +40,7 @@
 #define TIMER_CLIP_RETRY 8    /* the clipboard could not be sent yet */
 #define TIMER_SRV_PTR  9      /* a pointer move held back for the remmacc server (16 ms) */
 #define TIMER_FX_BLINK 10     /* caret of the file panel's name field */
+#define TIMER_REC      11     /* recording: a frame every 1/30 s (checked every 15 ms) */
 #define AUTOSCALE_MS   500
 #define VIDEO_RESIZE_MS 1000  /* the server's video restarts on a new size: wait for the window to settle */
 #define BAR_SHOW_MS    300
@@ -47,6 +49,8 @@
 #define BAR_ANIM_MS    15
 #define REG_PATH       L"Software\\remmacc"
 #define APP_TITLE      L"remmacc"
+
+#define BAR_DISPLAYS 6        /* display buttons in the bars (ID_DISPLAY_FIRST + 0..5) */
 
 static struct app {
     HINSTANCE inst;
@@ -93,6 +97,7 @@ static struct app {
     int ndisp;
     u32 disp_shown;
     wchar_t disp_label[48];
+    wchar_t disp_tip[BAR_DISPLAYS][64];   /* the bar's display buttons: "Schermo 2 · 1920 × 1200" */
 
     /* connection screen (connscreen.c), drawn by the renderer as a layer */
     connscreen *cs;
@@ -106,6 +111,7 @@ static struct app {
     bool capture, view_only;
     bool scale_auto;         /* Mac-side scaling follows the window size */
     double auto_factor;      /* last factor auto scaling asked for (0 = none yet) */
+    bool fit_first;          /* new connection: window at 100% once the first layout shows the display fits */
     bool slow_scale;         /* option: with Auto, reduce further on a slow link */
     int slow_step;           /* index into k_slow_steps (0 = no extra reduction) */
     int slow_bad, slow_good; /* seconds in a row with a slow / good link */
@@ -115,6 +121,7 @@ static struct app {
     bool remote;             /* remote and not fast (RTT and link estimate): x0.8 is the floor */
     int remote_s, fast_s;    /* seconds in a row looking remote-and-slow / fast */
     bool fs_on_connect;      /* go full screen as soon as a session is up */
+    bool rec_mic;            /* recordings take the microphone too */
     bool clip_on;            /* clipboard shared with the Mac */
     bool fs_once;            /* --fullscreen: the same, for this run only */
     wchar_t fs_monitor[CCHDEVICENAME];   /* PC monitor for full screen ("" = where the window is) */
@@ -126,7 +133,6 @@ static struct app {
     int quality;             /* enum rfb_quality */
     int srv_quality;         /* SRVS_QUALITY_*: image quality of the server's video */
     bool focus_anim;         /* pointer area first during full-screen animations */
-    bool input_first;        /* caret area first while typing (experimental) */
     kb_state kb;
     u8 buttons;
     int last_fx, last_fy;
@@ -153,7 +159,8 @@ static struct app {
      * Screen Sharing session stays for input, cursor, clipboard and the display layout, its own
      * picture reduced to APPLE_IDLE_SCALE.
      */
-    bool srv_video;          /* option: use the server's video when it is paired and verified */
+    bool srv_video;          /* option, off by default since 2026-12-08: the server's picture and input instead of
+                                Screen Sharing's (the server stays paired for the file transfer either way) */
     bool srv_ok;             /* the check of this connection verified the server */
     srv_session *srv;
     u32 srv_id;
@@ -177,6 +184,7 @@ static struct app {
     DWORD srv_retry_at;      /* a lost server session is tried again at this tick (0 = no) */
     int srv_retry_ms;        /* the delay of the next attempt: 3 s, doubling up to 60 s */
     bool apple_idle;         /* the Screen Sharing picture was reduced to APPLE_IDLE_SCALE */
+    LONG manual_milli;       /* manual scale last sent (x1000, after the points cap; 0 = none) */
 } g;
 
 static void srv_video_start(void);
@@ -191,7 +199,7 @@ static void release_input(void);
 /* Server-side scaling steps (%) and wheel speeds (points per notch). */
 static const int k_scales[] = { 100, 90, 80, 75, 66, 50, 33 };
 static const int k_wheel[] = { 40, 120, 240, 480 };
-enum { POP_MAIN = 1, POP_DISPLAYS };
+enum { POP_MAIN = 1 };
 
 /* ------------------------------------------------------------------ */
 /* utilities                                                           */
@@ -287,12 +295,12 @@ static void settings_load(void)
     if (g.quality < RFB_QUALITY_ADAPTIVE || g.quality > RFB_QUALITY_FULL) g.quality = RFB_QUALITY_ADAPTIVE;
     g.srv_quality = (int)MIN(reg_dword(L"ImageQuality", SRVS_QUALITY_BALANCED), (DWORD)(SRVS_QUALITIES - 1));
     g.focus_anim = reg_dword(L"FocusAnim", 1) != 0;
-    g.input_first = reg_dword(L"InputFirst", 0) != 0;
     g.scale_auto = reg_dword(L"ScaleAuto", 0) != 0;
     g.slow_scale = reg_dword(L"SlowLinkScale", 1) != 0;
     g.fs_on_connect = reg_dword(L"FullscreenOnConnect", 0) != 0;
+    g.rec_mic = reg_dword(L"RecordMicrophone", 0) != 0;
     g.clip_on = reg_dword(L"ClipboardSync", 1) != 0;
-    g.srv_video = reg_dword(L"ServerVideo", 1) != 0;
+    g.srv_video = reg_dword(L"UseServerVideo", 0) != 0;     /* a new name: Screen Sharing is the main path again */
     g.audio_mode = (int)MIN(reg_dword(L"Audio", RMCP_AUDIO_CLIENT), (DWORD)RMCP_AUDIO_BOTH);    /* on: used as soon as the server is paired and verified */
     reg_str(L"FsMonitor", g.fs_monitor, ARRAY_LEN(g.fs_monitor));
     g.bar_auto = reg_dword(L"FsBarAuto", 1) != 0;
@@ -316,12 +324,14 @@ static void settings_save(void)
     reg_set_dword(L"ImageQuality", (DWORD)g.srv_quality);
     RegDeleteKeyValueW(HKEY_CURRENT_USER, REG_PATH, L"MaxFps");     /* the old fps choice (until 2026-12-02) */
     reg_set_dword(L"FocusAnim", g.focus_anim);
-    reg_set_dword(L"InputFirst", g.input_first);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, REG_PATH, L"InputFirst");  /* "input first", removed 2026-12-08 */
     reg_set_dword(L"ScaleAuto", g.scale_auto);
     reg_set_dword(L"SlowLinkScale", g.slow_scale);
     reg_set_dword(L"FullscreenOnConnect", g.fs_on_connect);
+    reg_set_dword(L"RecordMicrophone", g.rec_mic);
     reg_set_dword(L"ClipboardSync", g.clip_on);
-    reg_set_dword(L"ServerVideo", g.srv_video);
+    reg_set_dword(L"UseServerVideo", g.srv_video);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, REG_PATH, L"ServerVideo");  /* on by default until 2026-12-08 */
     reg_set_dword(L"Audio", (DWORD)g.audio_mode);
     reg_set_str(L"FsMonitor", g.fs_monitor);
     reg_set_dword(L"FsBarAuto", g.bar_auto);
@@ -578,19 +588,21 @@ static void set_fullscreen(bool on);
 /* Icons: Segoe Fluent Icons (Windows 11) / Segoe MDL2 Assets code points. */
 static const fsbar_item k_bar_items[] = {          /* full screen */
     { ID_MENU, FSBAR_ICON, L"", L"Altre opzioni", false },
-    { ID_DISPLAYS, FSBAR_LABEL, L"Schermo", L"Schermo del Mac da visualizzare", false },
+    { ID_DISPLAY_FIRST + 0, FSBAR_DISPLAY, L"1", NULL, false },
+    { ID_DISPLAY_FIRST + 1, FSBAR_DISPLAY, L"2", NULL, false },
+    { ID_DISPLAY_FIRST + 2, FSBAR_DISPLAY, L"3", NULL, false },
+    { ID_DISPLAY_FIRST + 3, FSBAR_DISPLAY, L"4", NULL, false },
+    { ID_DISPLAY_FIRST + 4, FSBAR_DISPLAY, L"5", NULL, false },
+    { ID_DISPLAY_FIRST + 5, FSBAR_DISPLAY, L"6", NULL, false },
     { 0, FSBAR_SEP, NULL, NULL, false },
     { ID_SWAP_CTRL_CMD, FSBAR_TEXT, L"⌘", L"Ctrl di Windows come Command", false },
     { ID_CAPTURE_KEYS, FSBAR_ICON, L"", L"Cattura tasti di sistema (Win, Alt+Tab)", false },
     { ID_VIEW_ONLY, FSBAR_ICON, L"", L"Solo visualizzazione", false },
     { ID_CLIPBOARD, FSBAR_ICON, L"", L"Appunti condivisi con il Mac (testo formattato; immagini fino a 1 MB)", false },
     { ID_FILES, FSBAR_ICON, L"\xE8B7", L"Trasferimento file tra questo PC e il Mac", false },
-    { ID_SHOT, FSBAR_ICON, L"\xE722", L"Screenshot del Mac: negli appunti e in Immagini\\remmacc (Ctrl+Alt+S)", false },
     { 0, FSBAR_SEP, NULL, NULL, false },
-    { ID_SEND_CMD_TAB, FSBAR_ICON, L"", L"Invia Command+Tab", false },
-    { ID_SEND_CMD_SPACE, FSBAR_ICON, L"", L"Invia Command+Spazio (Spotlight)", false },
-    { ID_SEND_MISSION, FSBAR_ICON, L"", L"Invia Control+Su (Mission Control)", false },
-    { ID_REFRESH, FSBAR_ICON, L"", L"Aggiorna schermo", false },
+    { ID_SHOT, FSBAR_ICON, L"\xE722", L"Screenshot del Mac: negli appunti e in Immagini\\remmacc (Ctrl+Alt+S)", false },
+    { ID_REC, FSBAR_ICON, L"\xE7C8", L"Registra lo schermo del Mac in Video\\remmacc (Ctrl+Alt+R)", false },
     { 0, FSBAR_SEP, NULL, NULL, false },
     { ID_BAR_PIN, FSBAR_ICON, L"", L"Tieni la barra sempre visibile", false },
     { ID_MINIMIZE, FSBAR_ICON, L"", L"Riduci a icona", false },
@@ -600,19 +612,21 @@ static const fsbar_item k_bar_items[] = {          /* full screen */
 
 static const fsbar_item k_dock_items[] = {         /* windowed: docked at the top */
     { ID_MENU, FSBAR_ICON, L"", L"Altre opzioni", false },
-    { ID_DISPLAYS, FSBAR_LABEL, L"Schermo", L"Schermo del Mac da visualizzare", false },
+    { ID_DISPLAY_FIRST + 0, FSBAR_DISPLAY, L"1", NULL, false },
+    { ID_DISPLAY_FIRST + 1, FSBAR_DISPLAY, L"2", NULL, false },
+    { ID_DISPLAY_FIRST + 2, FSBAR_DISPLAY, L"3", NULL, false },
+    { ID_DISPLAY_FIRST + 3, FSBAR_DISPLAY, L"4", NULL, false },
+    { ID_DISPLAY_FIRST + 4, FSBAR_DISPLAY, L"5", NULL, false },
+    { ID_DISPLAY_FIRST + 5, FSBAR_DISPLAY, L"6", NULL, false },
     { 0, FSBAR_SEP, NULL, NULL, false },
     { ID_SWAP_CTRL_CMD, FSBAR_TEXT, L"⌘", L"Ctrl di Windows come Command", false },
     { ID_CAPTURE_KEYS, FSBAR_ICON, L"", L"Cattura tasti di sistema (Win, Alt+Tab)", false },
     { ID_VIEW_ONLY, FSBAR_ICON, L"", L"Solo visualizzazione", false },
     { ID_CLIPBOARD, FSBAR_ICON, L"", L"Appunti condivisi con il Mac (testo formattato; immagini fino a 1 MB)", false },
     { ID_FILES, FSBAR_ICON, L"\xE8B7", L"Trasferimento file tra questo PC e il Mac", false },
-    { ID_SHOT, FSBAR_ICON, L"\xE722", L"Screenshot del Mac: negli appunti e in Immagini\\remmacc (Ctrl+Alt+S)", false },
     { 0, FSBAR_SEP, NULL, NULL, false },
-    { ID_SEND_CMD_TAB, FSBAR_ICON, L"", L"Invia Command+Tab", false },
-    { ID_SEND_CMD_SPACE, FSBAR_ICON, L"", L"Invia Command+Spazio (Spotlight)", false },
-    { ID_SEND_MISSION, FSBAR_ICON, L"", L"Invia Control+Su (Mission Control)", false },
-    { ID_REFRESH, FSBAR_ICON, L"", L"Aggiorna schermo", false },
+    { ID_SHOT, FSBAR_ICON, L"\xE722", L"Screenshot del Mac: negli appunti e in Immagini\\remmacc (Ctrl+Alt+S)", false },
+    { ID_REC, FSBAR_ICON, L"\xE7C8", L"Registra lo schermo del Mac in Video\\remmacc (Ctrl+Alt+R)", false },
     { 0, FSBAR_SEP, NULL, NULL, false },
     { ID_FIT_WINDOW, FSBAR_ICON, L"\xE9A6", L"Finestra alla dimensione dello schermo del Mac, centrata", false },
     { ID_FULLSCREEN, FSBAR_ICON, L"", L"Schermo intero (Ctrl+Alt+Invio)", false },
@@ -688,6 +702,13 @@ static bool bar_note_active(void) { return g.bar_note[0] && (int)(g.bar_note_unt
 static void bar_update_label(void)
 {
     const wchar_t *t = bar_note_active() ? g.bar_note : g.bar_stats;
+    wchar_t r[300];
+    if (rec_active()) {      /* recording: the elapsed time first, refreshed with the stats every second */
+        unsigned s = (unsigned)rec_seconds();
+        _snwprintf(r, ARRAY_LEN(r) - 1, L"● REC %u:%02u:%02u  ·  %ls", s / 3600, s / 60 % 60, s % 60, t);
+        r[ARRAY_LEN(r) - 1] = 0;
+        t = r;
+    }
     if (g.bar) fsbar_set_label(g.bar, t);
     if (g.dock) fsbar_set_label(g.dock, t);
 }
@@ -956,6 +977,35 @@ static bool shown_native(double *nw, double *nh)
 
 static void srv_video_resize(void);
 
+/*
+ * Retina (2026-12-08): Screen Sharing never sends more than the shown display's points. A 5K
+ * display (density 2) comes as 2560x1440 at most: twice the pixels say nothing more on the PC,
+ * and cost four times the bytes (the user's rule, as for the server's capture).
+ */
+static double points_cap(void)
+{
+    for (int i = 0; i < g.ndisp; i++)
+        if (g.disp[i].id == g.disp_shown && g.disp[i].density >= 1.5)
+            return floor(1000.0 / g.disp[i].density) / 1000.0;
+    return 1.0;
+}
+
+static double mac_scale(double f) { return MIN(f, points_cap()); }
+
+/* Manual scale: sent again when the layout shows a new cap (first layout, another display). */
+static void manual_scale_apply(bool force)
+{
+    double f;
+    LONG milli;
+    if (g.scale_auto || !g.client || !g.connected || g.apple_idle) return;
+    f = mac_scale(g.server_scale_pct / 100.0);
+    milli = (LONG)(f * 1000.0 + 0.5);
+    if (!force && milli == g.manual_milli) return;
+    g.manual_milli = milli;
+    if (f < g.server_scale_pct / 100.0 - 0.001) LOG("ui: scale %d%% capped to the display's points: %.3f", g.server_scale_pct, f);
+    rfb_set_server_scale(g.client, f);
+}
+
 static void autoscale_apply(void)
 {
     RECT rc;
@@ -979,6 +1029,7 @@ static void autoscale_apply(void)
     f = MIN(1.0, MIN(aw / nw, ah / nh));
     f = floor(MAX(0.25, f) * 1000.0) / 1000.0;      /* rounded down: never larger than the area */
     if (f >= 0.99) f = 1.0;                         /* native size: exactly 1:1, nothing for the Mac to scale */
+    f = mac_scale(f);                               /* Retina: the display's points at most */
     if (g.slow_step > 0) f = floor(MAX(0.25, f * k_slow_steps[g.slow_step]) * 1000.0) / 1000.0;
     if (g.auto_factor > 0 && fabs(f - g.auto_factor) < 0.01) return;
     g.auto_factor = f;
@@ -1101,7 +1152,7 @@ static void apple_restore(void)
         g.auto_factor = 0;
         autoscale_apply();
     } else {
-        rfb_set_server_scale(g.client, g.server_scale_pct / 100.0);
+        manual_scale_apply(true);
     }
 }
 
@@ -1312,18 +1363,28 @@ static void bar_sync(void)
         fsbar_set_checked(b, ID_MENU, g.pop_open && g.pop_kind == POP_MAIN);
         fsbar_set_glyph(b, ID_BAR_PIN, g.bar_pinned ? L"" : L"",
                         g.bar_pinned ? L"Nascondi la barra automaticamente" : L"Tieni la barra sempre visibile");
-        fsbar_set_glyph(b, ID_DISPLAYS, g.disp_label,
-                        g.ndisp > 1 ? L"Schermo del Mac da visualizzare" : L"Il Mac ha un solo schermo");
-        fsbar_set_enabled(b, ID_DISPLAYS, g.connected && g.ndisp > 1);
+        /* User, 2026-12-13: one button per Mac display, no picker menu; none with a single display. */
+        for (int k = 0; k < BAR_DISPLAYS; k++) {
+            int id = ID_DISPLAY_FIRST + k;
+            bool on = g.connected && g.ndisp > 1 && k < g.ndisp;
+            fsbar_set_visible(b, id, on);
+            if (!on) continue;
+            _snwprintf(g.disp_tip[k], ARRAY_LEN(g.disp_tip[k]) - 1, L"Schermo %d%ls · %d × %d", k + 1,
+                       g.disp[k].main ? L" (principale)" : L"", g.disp[k].w, g.disp[k].h);
+            g.disp_tip[k][ARRAY_LEN(g.disp_tip[k]) - 1] = 0;
+            fsbar_set_glyph(b, id, k == 0 ? L"1" : k == 1 ? L"2" : k == 2 ? L"3" : k == 3 ? L"4" : k == 4 ? L"5" : L"6",
+                            g.disp_tip[k]);
+            fsbar_set_checked(b, id, g.disp[k].id == g.disp_shown);
+        }
         fsbar_set_enabled(b, ID_DISCONNECT, g.client != NULL);
-        fsbar_set_enabled(b, ID_SEND_CMD_TAB, g.connected && !g.view_only);
-        fsbar_set_enabled(b, ID_SEND_CMD_SPACE, g.connected && !g.view_only);
-        fsbar_set_enabled(b, ID_SEND_MISSION, g.connected && !g.view_only);
-        fsbar_set_enabled(b, ID_REFRESH, g.connected);
         fsbar_set_enabled(b, ID_FIT_WINDOW, g.connected);
         fsbar_set_enabled(b, ID_FILES, g.connected && g.srv_ok && g.srv_level >= RMCP_LEVEL_STEP3);
         fsbar_set_checked(b, ID_FILES, fx_visible());
         fsbar_set_enabled(b, ID_SHOT, g.connected && !fx_visible());
+        fsbar_set_enabled(b, ID_REC, (g.connected && !fx_visible()) || rec_active());
+        fsbar_set_checked(b, ID_REC, rec_active());
+        fsbar_set_glyph(b, ID_REC, L"\xE7C8", rec_active() ? L"Ferma la registrazione (Ctrl+Alt+R)"
+                                                         : L"Registra lo schermo del Mac in Video\\remmacc (Ctrl+Alt+R)");
     }
     bar_redraw();
 }
@@ -1336,23 +1397,15 @@ static void pop_build(void)
     static const wchar_t *const qual_l[] = { L"Adattiva", L"Migliaia di colori", L"Piena" };
     static const wchar_t *const filt_l[] = { L"Nitido", L"Morbido", L"Pixel" };
     static const wchar_t *const wheel_l[] = { L"Lenta", L"Normale", L"Veloce", L"Molto veloce" };
+    /* The keys for the Mac live here, not in the bar (user, 2026-12-13). */
+    static const wchar_t *const keys_l[] = { L"Command+Tab", L"Spotlight", L"Mission Control" };
+    static const int keys_ids[] = { ID_SEND_CMD_TAB, ID_SEND_CMD_SPACE, ID_SEND_MISSION };
     static const wchar_t *const send_l[] = { L"Uscita forzata", L"Command+Q", L"Blocca schermo" };
     static const int send_ids[] = { ID_SEND_FORCE_QUIT, ID_SEND_CMD_Q, ID_SEND_LOCK };
     menu *m = g.pop;
     int ids[8], sel = 0;
     menu_clear(m);
     menu_set_dpi(m, (int)GetDpiForWindow(g.main));
-    if (g.pop_kind == POP_DISPLAYS) {
-        for (int i = 0; i < g.ndisp && i < ID_DISPLAY_LAST - ID_DISPLAY_FIRST + 1; i++) {
-            wchar_t t[96], hint[32];
-            _snwprintf(t, ARRAY_LEN(t) - 1, L"%ls %d%ls", L"Schermo", i + 1, g.disp[i].main ? L" (principale)" : L"");
-            t[ARRAY_LEN(t) - 1] = 0;
-            _snwprintf(hint, ARRAY_LEN(hint) - 1, L"%d × %d", g.disp[i].w, g.disp[i].h);
-            hint[ARRAY_LEN(hint) - 1] = 0;
-            menu_toggle(m, ID_DISPLAY_FIRST + i, t, hint, g.disp[i].id == g.disp_shown, g.connected);
-        }
-        return;
-    }
     /* The options of Screen Sharing's picture do nothing while the server's video is on screen. */
     bool apple_pic = !video_shown();
     menu_action(m, ID_CONNECT, g.connected ? L"Connetti a un altro Mac…" : L"Connetti…", L"Ctrl+N", true);
@@ -1384,7 +1437,6 @@ static void pop_build(void)
     menu_sep(m);
     menu_toggle(m, ID_FOCUS_ANIM, L"Priorità al puntatore durante le animazioni", NULL, g.focus_anim, apple_pic);
     menu_toggle(m, ID_SLOW_SCALE, L"Riduci l'immagine se la rete è lenta (con Auto)", NULL, g.slow_scale, apple_pic);
-    menu_toggle(m, ID_INPUT_FIRST, L"Priorità a ciò che scrivi (sperimentale)", NULL, g.input_first, apple_pic);
     menu_toggle(m, ID_BAR_AUTO, L"Barra a schermo intero dal bordo superiore", NULL, g.bar_auto, true);
     menu_toggle(m, ID_FS_ON_CONNECT, L"Schermo intero appena connesso", NULL, g.fs_on_connect, true);
     monitors_enum();
@@ -1405,9 +1457,14 @@ static void pop_build(void)
         menu_chips(m, L"Monitor del PC per lo schermo intero", ids, labels, n + 1, msel, true);
     }
     menu_sep(m);
-    menu_chips(m, L"Invia al Mac", send_ids, send_l, 3, -1, g.connected && !g.view_only);
+    menu_chips(m, L"Invia al Mac", keys_ids, keys_l, 3, -1, g.connected && !g.view_only);
+    menu_chips(m, L"Invia al Mac: uscita e blocco", send_ids, send_l, 3, -1, g.connected && !g.view_only);
+    menu_action(m, ID_REFRESH, L"Aggiorna schermo", NULL, g.connected);
     if (!g.fullscreen) menu_action(m, ID_FIT_WINDOW, L"Finestra alla dimensione del Mac (centrata)", NULL, g.connected);
     menu_action(m, ID_SHOT, L"Screenshot del Mac", L"Ctrl+Alt+S", g.connected && !fx_visible());
+    menu_action(m, ID_REC, rec_active() ? L"Ferma la registrazione" : L"Registra lo schermo del Mac", L"Ctrl+Alt+R",
+                (g.connected && !fx_visible()) || rec_active());
+    menu_toggle(m, ID_REC_MIC, L"Registra anche il microfono", NULL, g.rec_mic, !rec_active());
     menu_sep(m);
     {
         char h[256];
@@ -1599,27 +1656,44 @@ static void set_fullscreen(bool on)
 /*
  * The window at the Mac display's real size, centred on its monitor (the bar's button and the ⋯ menu;
  * user, 2026-12-03). A display as big as the monitor or bigger gets the whole work area, and the
- * picture is then reduced to fit.
+ * picture is then reduced to fit. A Retina display counts by its points (see points_cap).
  */
-static void fit_window(void)
+static bool size_at_100(int *w, int *h, RECT *work)
 {
     RECT wr, vr;
     MONITORINFO mi = { sizeof mi };
-    int extra_w, extra_h, w, h, mw, mh, pw = g.fb_w, ph = g.fb_h;
+    int extra_w, extra_h, mw, mh, pw = g.fb_w, ph = g.fb_h;
     double nw, nh;
-    if (shown_native(&nw, &nh)) { pw = (int)nw; ph = (int)nh; }   /* the display, not a scaled picture */
-    if (g.fullscreen || pw <= 0 || ph <= 0) return;
-    if (IsZoomed(g.main)) ShowWindow(g.main, SW_RESTORE);
+    if (shown_native(&nw, &nh)) {                  /* the display, not a scaled picture */
+        double cap = g.srv ? 1.0 : points_cap();
+        pw = (int)(nw * cap + 0.5);
+        ph = (int)(nh * cap + 0.5);
+    }
+    *w = *h = 0;
+    if (pw <= 0 || ph <= 0) return false;
     GetWindowRect(g.main, &wr);
     GetClientRect(g.view, &vr);
     extra_w = (wr.right - wr.left) - vr.right;
     extra_h = (wr.bottom - wr.top) - vr.bottom + dock_height();
     GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST), &mi);
+    *work = mi.rcWork;
     mw = (int)(mi.rcWork.right - mi.rcWork.left);
     mh = (int)(mi.rcWork.bottom - mi.rcWork.top);
-    w = MIN(pw + extra_w, mw);
-    h = MIN(ph + extra_h, mh);
-    SetWindowPos(g.main, NULL, mi.rcWork.left + (mw - w) / 2, mi.rcWork.top + (mh - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    *w = MIN(pw + extra_w, mw);
+    *h = MIN(ph + extra_h, mh);
+    return pw + extra_w <= mw && ph + extra_h <= mh;
+}
+
+static void fit_window(void)
+{
+    RECT work;
+    int w, h;
+    if (g.fullscreen) return;
+    if (IsZoomed(g.main)) ShowWindow(g.main, SW_RESTORE);
+    size_at_100(&w, &h, &work);
+    if (w <= 0 || h <= 0) return;
+    SetWindowPos(g.main, NULL, work.left + ((int)(work.right - work.left) - w) / 2,
+                 work.top + ((int)(work.bottom - work.top) - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1692,6 +1766,7 @@ static void release_input(void)
 static void disconnect(void)
 {
     if (!g.client) return;
+    if (rec_active()) rec_stop();     /* the file is closed; WM_APP_REC tells */
     release_input();
     srv_video_stop(false);    /* the server's session goes with this connection */
     files_close();            /* and the file transfer with it */
@@ -1830,13 +1905,15 @@ static void connect_to(const wchar_t *pass)
     cfg.port = (u16)g.port;
     cfg.view_only = false;
     cfg.display_id = 0;                       /* the Mac's main display */
-    cfg.server_scale = g.scale_auto && g.auto_factor > 0 ? g.auto_factor : g.server_scale_pct / 100.0;
+    cfg.server_scale = g.scale_auto && g.auto_factor > 0 ? g.auto_factor : mac_scale(g.server_scale_pct / 100.0);
+    /* manual: the first layout sends it again only if the cap turns out different */
+    g.manual_milli = g.scale_auto ? 0 : (LONG)(cfg.server_scale * 1000.0 + 0.5);
     g.auto_factor = 0;      /* auto scaling re-fits once the first layout arrives */
+    g.fit_first = true;     /* and the window goes to 100% if the display fits (user, 2026-12-11) */
     slow_reset(false);      /* a new connection starts at the plain Auto size */
     cfg.quality = g.quality;
     cfg.max_fps = RFB_MAX_FPS;
     cfg.focus_anim = g.focus_anim;
-    cfg.input_first = g.input_first;
 
     disconnect();
     g.session++;
@@ -2196,6 +2273,74 @@ static void take_shot(void)
     if (!shot_take(g.main, px, w, h, g.mac_name[0] ? g.mac_name : g.host, msg, ARRAY_LEN(msg))) bar_note(msg, BAR_NOTE_MS);
 }
 
+/*
+ * The Mac's pointer drawn into a recorded frame (the stream has none: the client shows it as the
+ * Windows cursor). Where the local pointer was last seen over the picture, at the picture's scale.
+ */
+static void rec_draw_cursor(u32 *px, int w, int h, rect_t pic)
+{
+    static double u = -1, v = -1;
+    const rfb_cursor *c = g.cursor_img;
+    POINT pt;
+    double base = g.fb_w, nw, nh, s;
+    if (GetCursorPos(&pt) && ScreenToClient(g.view, &pt) && g.dst.w > 0 && g.dst.h > 0 && pt.x >= g.dst.x &&
+        pt.y >= g.dst.y && pt.x < g.dst.x + g.dst.w && pt.y < g.dst.y + g.dst.h) {
+        u = (double)(pt.x - g.dst.x) / g.dst.w;
+        v = (double)(pt.y - g.dst.y) / g.dst.h;
+    }
+    if (u < 0 || !c || g.cursor_hidden || c->w <= 0 || c->h <= 0 || !c->bgra || pic.w <= 0) return;
+    if (g.srv_cursor && shown_native(&nw, &nh)) base = nw;   /* the server's cursor: display pixels */
+    if (base <= 0) return;
+    s = pic.w / base;
+    {
+        int cw = MAX(1, (int)(c->w * s + 0.5)), ch = MAX(1, (int)(c->h * s + 0.5));
+        int x0 = pic.x + (int)(u * pic.w) - (int)(c->hot_x * s + 0.5);
+        int y0 = pic.y + (int)(v * pic.h) - (int)(c->hot_y * s + 0.5);
+        for (int y = 0; y < ch; y++) {
+            int ty = y0 + y, sy = MIN(c->h - 1, (int)(y / s));
+            if (ty < 0 || ty >= h) continue;
+            for (int x = 0; x < cw; x++) {
+                int tx = x0 + x, sx = MIN(c->w - 1, (int)(x / s));
+                u32 p = c->bgra[sy * c->w + sx];
+                if (tx >= 0 && tx < w && (p >> 24) >= 128) px[(size_t)ty * w + tx] = p | 0xFF000000u;
+            }
+        }
+    }
+}
+
+/* Every 15 ms while recording: a frame when one is due (30 per second). */
+static void rec_tick(void)
+{
+    u32 *buf;
+    int w, h;
+    rect_t pic;
+    if (!rec_active()) { KillTimer(g.view, TIMER_REC); return; }
+    if (!rec_frame_due() || !g.rnd || !(buf = rec_frame_buffer(&w, &h))) return;
+    if (render_capture(g.rnd, w, h, buf, &pic)) {
+        rec_draw_cursor(buf, w, h, pic);
+        rec_frame_commit();
+    }
+}
+
+/* The bar's button, the menu and Ctrl+Alt+R. */
+static void rec_toggle(void)
+{
+    wchar_t msg[260];
+    int w = 0, h = 0;
+    if (rec_active()) {
+        rec_stop();
+        bar_note(L"Chiusura del file della registrazione…", 3000);
+        update_checks();
+        return;
+    }
+    if (!g.rnd || !g.client || !g.connected || g.cs_visible) return;
+    if (!render_source_size(g.rnd, &w, &h)) { bar_note(L"Nessuna immagine del Mac da registrare", BAR_NOTE_MS); return; }
+    if (rec_start(g.main, w, h, g.rec_mic, g.mac_name[0] ? g.mac_name : g.host, msg, ARRAY_LEN(msg)))
+        SetTimer(g.view, TIMER_REC, 15, NULL);
+    bar_note(msg, 5000);
+    update_checks();
+}
+
 static void files_close(void)
 {
     fx_close();
@@ -2315,7 +2460,22 @@ static void on_rfb_event(WPARAM type, LPARAM lp)
         break;
     case RFB_EV_DISPLAYS:
         displays_refresh();
+        /*
+         * User, 2026-12-11: when the Mac display fits on this monitor, a new connection starts with
+         * the window at 100% (1:1, nothing for the Mac to scale). Only in Auto, in a plain window,
+         * once per connection: reconnects and later resizes by the user are left alone.
+         */
+        if (g.fit_first && !g.recon && g.ndisp > 0) {
+            RECT work;
+            int w, h;
+            g.fit_first = false;
+            if (g.scale_auto && !g.srv && !g.fullscreen && !IsZoomed(g.main) && size_at_100(&w, &h, &work)) {
+                LOG("ui: the Mac display fits on this monitor: window at 100%% (%dx%d with its frame)", w, h);
+                fit_window();
+            }
+        }
         update_checks();
+        if (!video_shown()) manual_scale_apply(false);
         if (g.scale_auto || g.srv) SetTimer(g.view, TIMER_AUTOSCALE, g.srv ? VIDEO_RESIZE_MS : AUTOSCALE_MS, NULL);
         break;
     case RFB_EV_CURSOR:
@@ -2585,6 +2745,7 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (wp == TIMER_SRV_PTR) { KillTimer(hwnd, TIMER_SRV_PTR); srvs_pointer_flush(g.srv); }
         else if (wp == TIMER_CS_BLINK) { if (g.cs_visible && cs_blink(g.cs) == CS_REDRAW) draw(); }
         else if (wp == TIMER_FX_BLINK) files_action(fx_blink());
+        else if (wp == TIMER_REC) rec_tick();
         else bar_timer(wp);
         return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
@@ -2650,6 +2811,12 @@ static LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == 'S' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000) && !g.cs_visible &&
             !fx_visible()) {
             if (down && !(lp & (1 << 30))) take_shot();      /* not on auto-repeat */
+            return 0;
+        }
+        /* Ctrl+Alt+R: recording on/off (local, step 4c); its key-up is not sent either. */
+        if (wp == 'R' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000) && !g.cs_visible &&
+            !fx_visible()) {
+            if (down && !(lp & (1 << 30))) rec_toggle();
             return 0;
         }
         /* Ctrl+Alt+Home: full-screen bar on/off (local, like the Remote Desktop client). */
@@ -2795,6 +2962,8 @@ static void on_command(int id)
     case ID_SHOT:
         take_shot();
         break;
+    case ID_REC: rec_toggle(); break;
+    case ID_REC_MIC: g.rec_mic = !g.rec_mic; settings_save(); break;
     case ID_FILES:            /* the bar button and the menu: open or close the panel */
         if (fx_visible()) files_hide();
         else files_show();
@@ -2828,7 +2997,6 @@ static void on_command(int id)
         InvalidateRect(g.view, NULL, FALSE);
         break;
     case ID_MENU: pop_open_at(POP_MAIN, ID_MENU); return;
-    case ID_DISPLAYS: displays_refresh(); pop_open_at(POP_DISPLAYS, ID_DISPLAYS); return;
     case ID_REFRESH:              /* the server's video: a new keyframe; Screen Sharing: the whole view */
         if (video_shown()) srvs_keyframe(g.srv);
         else if (g.client && g.connected) rfb_request_refresh(g.client);
@@ -2844,17 +3012,12 @@ static void on_command(int id)
     case ID_FOCUS_ANIM:
         g.focus_anim = !g.focus_anim;
         settings_save();
-        if (g.client) rfb_set_flow(g.client, RFB_MAX_FPS, g.focus_anim, g.input_first);
+        if (g.client) rfb_set_flow(g.client, RFB_MAX_FPS, g.focus_anim);
         break;
     case ID_SLOW_SCALE:
         g.slow_scale = !g.slow_scale;
         settings_save();
         if (!g.slow_scale) slow_reset(true);
-        break;
-    case ID_INPUT_FIRST:
-        g.input_first = !g.input_first;
-        settings_save();
-        if (g.client) rfb_set_flow(g.client, RFB_MAX_FPS, g.focus_anim, g.input_first);
         break;
     case ID_QUAL_ADAPTIVE: case ID_QUAL_THOUSANDS: case ID_QUAL_FULL:
         g.quality = id - ID_QUAL_ADAPTIVE;
@@ -2874,7 +3037,7 @@ static void on_command(int id)
         slow_reset(false);
         settings_save();
         /* while the server's video is on screen, Screen Sharing stays reduced: applied when it comes back */
-        if (g.client && g.connected && !video_shown()) rfb_set_server_scale(g.client, g.server_scale_pct / 100.0);
+        if (!video_shown()) manual_scale_apply(true);
         break;
     case ID_SEND_CMD_TAB: send_combo(cmd_tab, 2); break;
     case ID_SEND_CMD_SPACE: send_combo(cmd_space, 2); break;
@@ -2968,6 +3131,13 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_SRVS:
         on_srvs_event(wp, lp);
         return 0;
+    case WM_APP_REC: {
+        wchar_t note[300];
+        rec_finished(note, ARRAY_LEN(note));
+        KillTimer(g.view, TIMER_REC);
+        if (!g.quitting) { bar_note(note, 10000); update_checks(); }
+        return 0;
+    }
     case WM_APP_SHOT: {
         wchar_t note[260];
         shot_finished(lp, note, ARRAY_LEN(note));
@@ -3038,6 +3208,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g.quitting = true;
         fx_close();
         shot_shutdown();
+        rec_shutdown();
         clipsync_shutdown();
         KillTimer(hwnd, TIMER_STATS);
         disconnect();
@@ -3089,10 +3260,6 @@ static bool parse_args(bool *auto_connect)
             g.fs_once = true;
         } else if (!wcscmp(a, L"--no-focus")) {
             g.focus_anim = false;
-        } else if (!wcscmp(a, L"--input-first")) {
-            g.input_first = true;
-        } else if (!wcscmp(a, L"--no-input-first")) {
-            g.input_first = false;
         } else if (!wcscmp(a, L"--no-dialog")) {
             *auto_connect = false;
         } else if (a[0] != L'-') {

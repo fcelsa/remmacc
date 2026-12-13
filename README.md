@@ -30,14 +30,15 @@ Enable **System Settings → General → Sharing → Screen Sharing** and allow 
 
 ```
 remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality adaptive|thousands|full]
-            [--no-focus] [--input-first] [--fullscreen] [--no-dialog]
+            [--no-focus] [--fullscreen] [--no-dialog]
 ```
 
 - `--log` writes events and 5-second summaries. It never writes credentials or clipboard content.
 - **Screen Sharing**: Apple's RFB 3.889, with an AES-128 encrypted session as between Macs. It is the only RFB dialect remmacc speaks: plain VNC (unencrypted, with DES or no authentication) was removed on 2026-11-28.
-  - The Mac's **main display** is shown; the display picker on the bar switches to another one (never both at once).
+  - The Mac's **main display** is shown; the numbered display buttons on the bar switch to another one (never both at once).
   - *Reduce on the Mac* (100…33%) makes the Mac shrink the image before compressing it, which is the key setting on slow links.
   - **Auto** (first chip) fits the Mac-side scaling to the picture area: the window under the bar, or the monitor in full screen. It is re-fitted 0.5 s after a resize, a full-screen switch or a display switch. The image then arrives at exactly the size it is shown, 1:1: sharp text, no GPU resampling, and no more pixels than needed on the wire.
+  - **Retina** (2026-12-08): the Mac is never asked for more than the shown display's points. A 5K display (density 2) comes as 2560x1440 at most, whatever the chip or the PC monitor: the doubled pixels add nothing on the PC and cost four times the bytes. A manual chip above the cap is capped (logged as `ui: scale … capped to the display's points`).
   - **On a slow link**, with Auto (⋯ *Reduce the picture on a slow link*, on by default):
     - When the connection dot stays amber or red for 5 s, the Mac is asked for a picture at ×0.8 of the Auto size; if it stays slow, at ×0.6, the floor chosen for non-Retina Macs. That is 36% and 64% fewer pixels to encode and send.
     - The GPU enlarges the picture with the *Nitido* filter, and the bar shows "immagine al 80%".
@@ -46,12 +47,12 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
     - On any change of size, the old picture is resampled into the new framebuffer, so nothing goes dark while the Mac's first frame at the new size is on its way.
     - **Remote link**: when the minimum TCP round trip, read from Windows (`SIO_TCP_INFO`), is above 15 ms and the link estimate stays under 15 Mbit/s for 5 s, ×0.8 becomes the starting point and the floor. On the M4 that is 2048x1152, about the M1's 1920x1200. The floor is sticky, since every change of scale repaints the whole screen: it is lifted only after 2 minutes in a row at 25 Mbit/s or more. The LAN, under 1–2 ms, never counts as remote.
   - *Colour quality*: **Adaptive** (default, Apple's lossy codec as between Macs, much faster), **Thousands of colours** (RGB 5-5-5), **Full** (lossless ZRLE, slow on remote links). Also `--quality adaptive|thousands|full`.
-- **The remmacc server**, once it is paired (⋯ *Abbina il server remmacc*):
-  - **Switching to the server.** At each connection remmacc first logs in through Screen Sharing, then verifies the server: pinned key and long-term PSK. It then switches the picture to the server's H.264 video, decoded on the GPU. The picture arrives at the size of the window, at most the display's pixels.
+- **The remmacc server**, once it is paired (⋯ *Abbina il server remmacc*). Since 2026-12-08 **Screen Sharing is the main path** (picture, input, clipboard); the server is verified at each connection and used for the **file transfer**, and for the picture, input and audio only when ⋯ *Usa il server remmacc (immagine e input)* is turned on (off by default; the setting is now `UseServerVideo`).
+  - **Switching to the server** (option on). At each connection remmacc first logs in through Screen Sharing, then verifies the server: pinned key and long-term PSK. It then switches the picture to the server's H.264 video, decoded on the GPU. The picture arrives at the size of the window, at most the display's pixels.
   - **Input.** Keyboard, pointer, wheel and the system cursor go through the server too, once `remmaccd` has the Accessibility permission. Keys are sent as physical keys, so the Mac's own layout makes the characters. Without the permission, input stays on Screen Sharing and the bar says so.
   - **Screen Sharing in the background.** It stays connected without frames: one every 30 s, plus small liveness probes. It keeps the clipboard, the lock screen and the fallback. If the server's session ends, Screen Sharing's picture comes back at once.
-  - **Menu.** The ⋯ options for Screen Sharing's picture are disabled meanwhile: reduction, colour quality, slow-link reduction, focus and input priority. *Updates per second* sets the server's frame rate, and *Aggiorna schermo* asks it for a keyframe.
-  - **Turning it off.** ⋯ *Usa il server remmacc (immagine e input)* turns it off. *Dimentica il server remmacc* removes the pairing.
+  - **Menu.** The ⋯ options for Screen Sharing's picture are disabled meanwhile: reduction, colour quality, slow-link reduction and focus. *Qualità dell'immagine* sets the server's bitrate ceiling, and *Aggiorna schermo* asks it for a keyframe.
+  - **Turning it off.** The same ⋯ option turns it off again. *Dimentica il server remmacc* removes the pairing.
 
 **Interface.** There is no Windows menu, toolbar or status bar: everything is drawn in Direct3D in the same dark style (`canvas.c`), as layers over the remote picture.
 - **The real size, never enlarged** (full screen 2026-12-02, window 2026-12-03): the Mac's display is shown at most 1:1, centred (a 1920x1200 display on a 2560x1440 monitor stays 1920x1200); a display bigger than the area is fitted. The windowed bar has a button (and the ⋯ menu an entry) that sizes the window to the Mac's display and centres it on its monitor, within the work area.
@@ -60,17 +61,18 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
     - The dot comes from flow control: **green** while the pacing interval stays within 1.5× the frame time at the chosen fps, **amber** up to 4× ("rete lenta"), **red** above that or while reconnecting ("rete molto lenta"). Auto or a stronger reduction usually brings it back to green.
   - Buttons:
     - **⋯** opens the menu;
-    - **Display n/m ▾** picks the Mac display to show (enabled when the Mac has more than one);
+    - **display buttons** (a small monitor with its number, 1 to 6): one per Mac display, the one shown highlighted; none when the Mac has a single display;
     - toggles: Ctrl as ⌘, capture system keys, view only, shared clipboard;
     - **file transfer** (the folder icon): opens or closes the file panel, with a server that has it;
     - **screenshot** (the camera icon, or `Ctrl+Alt+S`): the Mac's picture as shown, without the bar or the panels, copied to the clipboard and saved as a PNG in *Pictures\remmacc* (`remmacc-<Mac>-<date>-<time>.png`, never overwritten);
-    - send ⌘Tab, Spotlight, Mission Control; refresh;
+    - **record** (the round button, or `Ctrl+Alt+R`): the Mac's picture with its pointer into an MP4 (H.264 at 30 fps, AAC) in *Videos\remmacc*, at the picture's size when it starts; the sound is the PC's (what it plays, so the Mac's too with the remmacc server, and the microphone if chosen in the ⋯ menu): Screen Sharing carries none. The bar's label shows `● REC` and the time; the file is complete once the recording stops (stop, disconnect or quit);
     - full screen, disconnect.
 - **The ⋯ menu** holds everything else. Choices are rows of chips rather than submenus:
   - connect / disconnect;
   - reduce on the Mac, colour quality, updates per second, scaling filter, wheel speed;
   - scaling filter: *Nitido* (default), *Morbido* (bilinear), *Pixel*. *Nitido* is Catmull-Rom bicubic plus sharpening, held within the 4 source pixels around each point so glyphs get no halos;
-  - toggles: reduce the picture on a slow link, pointer first during animations, what you type first (experimental), full-screen bar from the top edge, **full screen as soon as connected**;
+  - keys for the Mac: ⌘Tab, Spotlight, Mission Control; force quit, ⌘Q, lock screen; refresh the screen;
+  - toggles: reduce the picture on a slow link, pointer first during animations, full-screen bar from the top edge, **full screen as soon as connected**;
   - **PC monitor for full screen** (when there is more than one): where the window is, or a given monitor (remembered by its device name);
   - send Force Quit, Command+Q, Lock screen;
   - window at the size of the Mac's display (centred), screenshot of the Mac;
@@ -92,7 +94,6 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
 | *Wheel speed* (⋯) | 40/120/240/480 points per notch (Apple precise scrolling 0x17) |
 | *Image quality* (⋯, with the server) | *Veloce* / *Bilanciata* (default) / *Migliore*: the bitrate ceiling for the picture (600 / 1000 / 1700 kbit/s per megapixel; 2.2 / 3.7 / 6.3 Mbit/s at 2560x1440). The frame rate is the server's: there is no choice any more (2026-12-02; Screen Sharing keeps 30 at most) |
 | *Pointer first during animations* (⋯) | focus mode, see below; on by default, `--no-focus` turns it off |
-| *What you type first* (⋯, experimental) | input first, see below; off by default, `--input-first` turns it on |
 
 **Full-screen bar** (`fsbar.c`). In full screen the bar is hidden and slides down from the top edge, across the whole width (user, 2026-11-29).
 - It opens when the pointer rests for 0.3 s at the top edge, in its central part (1000 points wide at most). The Mac's menus at the left and its status icons at the right stay reachable.
@@ -177,10 +178,7 @@ remmacc.exe [host[:port]] [-u user] [--log file.log] [--scale 0.5] [--quality ad
 - While it is on, updates are live only in an area around the pointer (40% of each side), which follows the mouse. The rest of the screen comes from the Mac's pushes, slowed to one every 1.5 s.
 - It ends as soon as you scroll or drag, or when the background calms down.
 
-**Input first** (experimental, off by default). While you type, updates come only from the area where your keystrokes were answered, i.e. around the text caret.
-- The rest of the screen follows every 1.5 s, and in full 0.7 s after the last key.
-- The echo of a key then never waits behind refinements or animations elsewhere on the screen.
-- Details and measurements: PROTOCOL 1h.
+**Input first** was removed on 2026-12-08: in two live tests it gained nothing, since nothing was ever queued in front of a keystroke's echo (PROTOCOL 1h).
 
 **Latency measurements** (`rfb_attn.c`, in the `--log` file):
 - For every key, click and wheel event, the log records how long the Mac took to show new pixels (`attn: … first pixels`) and how much data arrived ahead of them.
@@ -203,14 +201,15 @@ src/
   fxeng.c         file-transfer engine: requests to files.c, Windows files, copies both ways with flow control
   filexfer.c      the file-transfer panel, drawn over the view: two panels, copy, new folder, preview, drag and drop
   img.c           WIC image conversions: decode, PNG encode, DIB <-> PNG, with size bounds
-  menu.c          drawn popup menus (the ⋯ menu, display picker): actions, toggles, rows of chips
+  rec.c           screen recording: MP4 (H.264 30 fps + AAC) through the Media Foundation sink writer, PC sound by WASAPI capture
+  menu.c          drawn popup menus (the ⋯ menu): actions, toggles, rows of chips
   keymap.c        VK -> X11 keysym (Screen Sharing) or scan code -> macOS key code (server); AltGr, Ctrl/Cmd swap
   rfb.c           RFB session (own thread): handshake, message loop, dirty tracking
   rfb_auth.c      security type 30 (Apple Diffie-Hellman), the only one accepted
   rfb_decode.c    Raw, Zlib, ZRLE, Cursor, Apple 1002 (RGB555) and 1011 (adaptive): only what remmacc asks for
   rfb_apple.c     Apple 3.889 dialect: encryption, display layout/selection, scaling, push updates
-  rfb_flow.c      flow control (own thread): paced requests and pushes, focus mode, input first, scaling watchdog, pause
-  rfb_attn.c      change map, input-to-pixels latency, key zone (where keystrokes are answered)
+  rfb_flow.c      flow control (own thread): paced requests and pushes, focus mode, request mode, scaling watchdog, pause
+  rfb_attn.c      change map, input-to-pixels latency
   mvs.c           Apple adaptive codec (port of Vesper/ard-rs, MIT, see THIRD-PARTY-NOTICES.md)
   inflate.c       streaming zlib decompressor (RFB flushed chunks), table-driven
   crypto.c        CNG wrappers: RNG, MD5, AES-ECB, finite-field DH
@@ -220,6 +219,7 @@ tests/
                   clipboard archive / stored zlib / text / RTF, Noise (RFC 7748, cacophony vector), rmcp codec
   vdec_test.c     GPU decode round trip: Windows H.264 / HEVC encoder -> vdec_mf.c -> NV12 texture, PSNR
   audio_test.c    AAC round trip: Windows AAC encoder -> audio.c decoder (level, frequency, channels), playback path
+  rec_test.c      recording round trip: synthetic frames and the PC's sound -> MP4, read back (H.264 size, 30 fps, AAC, duration)
   fx_test.c       fxeng.c against the server's own files.c in a sandbox folder: user space, copies, conflicts, cancel
   gen_vectors.pl  generates zlib vectors with Z_SYNC_FLUSH, as real servers do
 tools/mkicon.c    generates res\remmacc.ico with the UI canvas (build.ps1 -Icon)
@@ -276,4 +276,4 @@ Tested live on two Macs: a Mac mini M4 with two displays and a Mac mini M1. All 
 - **The remmacc server** (2026-11-27): video, input and cursor work live over Tailscale; input -> new picture p50 117 ms. The code was audited and cleaned on 2026-11-28: plain VNC, CopyRect and the probe tools were removed.
 - **Step 1d** (tested 2026-11-28): Screen Sharing at the lock screen and the server again after the unlock, display changes, retries of a lost server session, HEVC with an automatic fallback to H.264.
 - **Step 3** (2026-11-28, awaiting the Mac build and its test): clipboard through the server (formatted text, images up to 1 MB), the Mac's audio on the PC (AAC, the Mac silent by default), file transfer in a two-panel window. See [docs/SERVER_STEP3.md](docs/SERVER_STEP3.md).
-- **Next**: step 4, screenshots and screen recording on the client; then installation and signing, then the security audit ([docs/SERVER.md](docs/SERVER.md), Plan). Virtual displays are dropped for now.
+- **Next**: step 4, screenshots and screen recording on the client; then installation and signing, then the security audit ([docs/SERVER.md](docs/SERVER.md), Plan). Virtual displays are dropped for good (2026-12-03, [docs/VIRTUAL_DISPLAY.md](docs/VIRTUAL_DISPLAY.md)): the work moves to WAN optimisation.

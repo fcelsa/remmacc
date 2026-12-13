@@ -38,6 +38,12 @@ struct renderer {
     float clear[4];
     int bw, bh;          /* back buffer size */
     int filter;          /* 0 bicubic, 1 bilinear, 2 nearest */
+    /* recording (render_capture): one render target, two staging textures read back a call late */
+    ID3D11Texture2D *cap_rt, *cap_st[2];
+    ID3D11RenderTargetView *cap_rtv;
+    int cap_w, cap_h, cap_i;
+    bool cap_full[2];
+    rect_t cap_pic[2];
 };
 
 /*
@@ -291,6 +297,7 @@ void render_destroy(renderer *r)
 {
     if (!r) return;
     if (r->ctx) ID3D11DeviceContext_ClearState(r->ctx);
+    render_capture_end(r);
     SAFE_RELEASE(r->srv, ID3D11ShaderResourceView);
     SAFE_RELEASE(r->tex, ID3D11Texture2D);
     for (int i = 0; i < RENDER_LAYERS; i++) {
@@ -588,6 +595,94 @@ done:
     SAFE_RELEASE(rtv, ID3D11RenderTargetView);
     SAFE_RELEASE(rt, ID3D11Texture2D);
     return px;
+}
+
+bool render_source_size(renderer *r, int *w, int *h)
+{
+    bool video = r->video && r->vtex && r->vw > 0 && r->vh > 0;
+    *w = video ? r->vw : r->srv ? r->tw : 0;
+    *h = video ? r->vh : r->srv ? r->th : 0;
+    return *w > 0 && *h > 0;
+}
+
+void render_capture_end(renderer *r)
+{
+    if (!r) return;
+    SAFE_RELEASE(r->cap_rtv, ID3D11RenderTargetView);
+    SAFE_RELEASE(r->cap_rt, ID3D11Texture2D);
+    SAFE_RELEASE(r->cap_st[0], ID3D11Texture2D);
+    SAFE_RELEASE(r->cap_st[1], ID3D11Texture2D);
+    r->cap_w = r->cap_h = 0;
+    r->cap_full[0] = r->cap_full[1] = false;
+}
+
+bool render_capture(renderer *r, int ow, int oh, u32 *out, rect_t *pic)
+{
+    static const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    D3D11_MAPPED_SUBRESOURCE m;
+    rect_t dst = { 0, 0, 0, 0 };
+    int sw, sh, prev;
+    bool got = false;
+    if (ow <= 0 || oh <= 0 || ow > 8192 || oh > 8192) return false;
+    if (ow != r->cap_w || oh != r->cap_h || !r->cap_rt) {
+        D3D11_TEXTURE2D_DESC td;
+        render_capture_end(r);
+        memset(&td, 0, sizeof td);
+        td.Width = (UINT)ow;
+        td.Height = (UINT)oh;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(ID3D11Device_CreateTexture2D(r->dev, &td, NULL, &r->cap_rt)) ||
+            FAILED(ID3D11Device_CreateRenderTargetView(r->dev, (ID3D11Resource *)r->cap_rt, NULL, &r->cap_rtv))) {
+            render_capture_end(r);
+            return false;
+        }
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (int i = 0; i < 2; i++)
+            if (FAILED(ID3D11Device_CreateTexture2D(r->dev, &td, NULL, &r->cap_st[i]))) {
+                render_capture_end(r);
+                return false;
+            }
+        r->cap_w = ow;
+        r->cap_h = oh;
+        r->cap_i = 0;
+    }
+    /* This call's frame: the picture fitted into ow x oh, centred. */
+    if (render_source_size(r, &sw, &sh)) {
+        double s = MIN((double)ow / sw, (double)oh / sh);
+        dst.w = MAX(1, MIN(ow, (int)(sw * s + 0.5)));
+        dst.h = MAX(1, MIN(oh, (int)(sh * s + 0.5)));
+        dst.x = (ow - dst.w) / 2;
+        dst.y = (oh - dst.h) / 2;
+    }
+    ID3D11DeviceContext_OMSetRenderTargets(r->ctx, 1, &r->cap_rtv, NULL);
+    ID3D11DeviceContext_ClearRenderTargetView(r->ctx, r->cap_rtv, black);
+    if (dst.w > 0) draw_source(r, &dst);
+    ID3D11DeviceContext_OMSetRenderTargets(r->ctx, 0, NULL, NULL);
+    ID3D11DeviceContext_CopyResource(r->ctx, (ID3D11Resource *)r->cap_st[r->cap_i], (ID3D11Resource *)r->cap_rt);
+    r->cap_full[r->cap_i] = true;
+    r->cap_pic[r->cap_i] = dst;
+    /* The previous call's frame: its copy has had a frame's time to finish. */
+    prev = r->cap_i ^ 1;
+    if (r->cap_full[prev] &&
+        SUCCEEDED(ID3D11DeviceContext_Map(r->ctx, (ID3D11Resource *)r->cap_st[prev], 0, D3D11_MAP_READ, 0, &m))) {
+        for (int y = 0; y < oh; y++) {
+            const u32 *src = (const u32 *)((const u8 *)m.pData + (size_t)y * m.RowPitch);
+            u32 *d = out + (size_t)y * ow;
+            for (int x = 0; x < ow; x++) d[x] = src[x] | 0xFF000000u;
+        }
+        ID3D11DeviceContext_Unmap(r->ctx, (ID3D11Resource *)r->cap_st[prev], 0);
+        *pic = r->cap_pic[prev];
+        got = true;
+    }
+    r->cap_i = prev;
+    return got;
 }
 
 /* Like render_place_layer, but the image is stretched to w x h (a 1x1 layer becomes a tint). */

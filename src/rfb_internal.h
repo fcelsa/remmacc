@@ -33,7 +33,7 @@ typedef struct rfb_display {
 #define FLOW_GRID_H 9
 #define FLOW_CELL_SAMPLES 8   /* 8 x 8 sampled pixels per cell */
 
-/* Attention (rfb_attn.c): change map, input latency, key zone. */
+/* Attention (rfb_attn.c): change map, input latency. */
 #define ATTN_TILE  32
 #define ATTN_HIST  256
 enum { ATTN_KEY, ATTN_CLICK, ATTN_WHEEL, ATTN_KINDS };
@@ -70,8 +70,6 @@ typedef struct rfb_attn {
     double last_input[ATTN_KINDS];
     double bg_change_ms;               /* last change nobody asked for */
     double report_ms;
-    rect_t zone;                       /* where keystrokes were answered (fb coordinates) */
-    double zone_ms;
 } rfb_attn;
 
 /*
@@ -86,7 +84,7 @@ typedef struct rfb_flow {
     SRWLOCK gate;
     bool active;                       /* encrypted session up (write: exclusive gate) */
 
-    volatile LONG max_fps, focus_enabled, input_enabled;   /* options (UI) */
+    volatile LONG max_fps, focus_enabled;   /* options (UI) */
     volatile LONG64 last_scroll_tick;              /* GetTickCount64 of the last wheel / drag */
     volatile LONG ptr_known;                       /* a pointer event was sent */
     int press_x, press_y;                          /* UI thread: where the buttons went down */
@@ -98,6 +96,7 @@ typedef struct rfb_flow {
     double last_update_ms;
     bool want_req;                     /* an update arrived since the last paced request */
     bool layout_reset;                 /* new display layout: re-arm pushes, full repaint */
+    bool layout_rearm;                 /* the same layout again (Monterey): re-arm pushes, changes only */
     double transition_ms;              /* last session change hint (MiscStatus 0x0b/0x0c, layout) */
     LONG scale_req_milli;              /* SetServerScaling awaiting confirmation (0 = none) */
     double scale_req_ms;
@@ -109,13 +108,9 @@ typedef struct rfb_flow {
     double win_t0, bg_t0, recenter_ms, retune_ms;
     int hot, cold;
     bool focus, pushes_armed;
-    bool zone_on;                      /* input first: requests limited to the key zone */
     bool reqmode;                      /* slow link: one request in flight instead of Apple pushes */
     double slow_since, good_since;     /* link slow / good since (0 = not) */
     double req_iv;                     /* request mode: pacing without the link term */
-    rect_t zone;
-    double zone_t0;
-    int zone_reqs;
     double probe_ms;                  /* liveness probe sent at (0 = none pending) */
     int probe_stage;                   /* 0 = probe sent, 1 = unanswered: pushes re-armed, last chance */
     volatile LONG paused;              /* rfb_set_paused: another source shows the picture */
@@ -170,6 +165,11 @@ struct rfb_client {
 
     /* Apple display layout (protocol thread) */
     rfb_display displays[RFB_MAX_DISPLAYS];
+    u8 layout_sig[14 + RFB_MAX_DISPLAYS * 32];   /* the fields of the layout in use (see parse_layout) */
+    size_t layout_sig_len;
+    u32 layout_same;           /* identical layouts ignored this connection */
+    u32 layout_idle_same;      /* of those, unprompted: >= 1 s after the last layout and any SetServerScaling */
+    double layout_ms, scale_sent_ms;   /* scale_sent_ms also from the UI thread: a hint, no lock */
     int ndisplays;
     u32 current_display;       /* as reported by the Mac */
     u32 requested_display;     /* last SetDisplay sent, 0 = none */
@@ -187,13 +187,14 @@ struct rfb_client {
     bool clip_too_big;
     LONG clip_seq;             /* archives received so far */
     volatile LONG clip_req_id; /* ids for our 0x0b / 0x1f messages */
+    volatile LONG clip_mac_id; /* the id of the Mac's last 0x1f: our 0x1f echoes it, as noVNC-ARD does */
     volatile LONG bulk_rx;     /* a big message (pasteboard) is being read: the Mac is alive */
     bool clip_abort;           /* an oversized pasteboard was cut off by dropping the connection */
     volatile LONG ptr_scale_milli;  /* pointer divisor * 1000 (server scaling) */
     volatile LONG crop_x, crop_y;   /* crop origin for pointer translation */
 
     rfb_flow flow;             /* request pacing, Apple pushes, focus mode */
-    rfb_attn attn;             /* change map, input latency, key zone */
+    rfb_attn attn;             /* change map, input latency */
     u64 kind_bytes[3];         /* 1011 bytes by kind: base pass, refinement, tables (protocol thread) */
     u64 sum_kind0[3];
     u64 sum_out0, sum_writes0, sum_ptr0, sum_merged0;
@@ -207,6 +208,16 @@ struct rfb_client {
     /* stats */
     volatile LONG64 updates, rects;
     volatile LONG last_encoding;
+    u32 bad_rects;             /* 1011 rects outside the framebuffer, skipped (Mac-side bug) */
+    u32 empty_raw;             /* Monterey's 0x0 Raw rects with a length-prefixed body, skipped */
+    u32 dark_rects;            /* big rects that decoded (almost) all black, logged */
+    /* Mac-side scaling misbehaves (Monterey: the same layout every ~1.6 s, a black frame after each,
+       empty Raw rects): 1.0 is sent instead, the PC scales. Kept across reconnects of this client. */
+    volatile LONG no_server_scale;
+    /* The last update and rect headers across updates (protocol thread), logged when the stream goes
+       out of step: on Monterey the bad header is the first of its update (2026-12-11). */
+    struct { u32 upd, nrects, at, len; u8 hdr[12]; } seen[16];
+    u32 nseen, nupd;
     double cpu_ms;             /* decode CPU time of the current update (protocol thread) */
     double sum_t0, sum_cpu_ms, sum_net_ms;   /* periodic summary window */
     u64 sum_bytes0, sum_updates0, sum_px;
@@ -253,6 +264,7 @@ void flow_free(rfb_client *c);
 void flow_set_active(rfb_client *c, bool active);               /* protocol thread */
 void flow_on_update(rfb_client *c, u64 bytes, double net_ms, double cpu_ms);
 void flow_on_layout(rfb_client *c);
+void flow_on_same_layout(rfb_client *c);
 void flow_note_transition(rfb_client *c);                       /* MiscStatus 0x0b / 0x0c */
 void flow_note_alive(rfb_client *c);                            /* data other than screen updates arrived */
 void flow_note_scale(rfb_client *c, double factor);             /* a SetServerScaling was sent */
@@ -264,10 +276,9 @@ void attn_init(rfb_client *c);
 void attn_free(rfb_client *c);
 void attn_scan(rfb_client *c, int x, int y, int w, int h);       /* protocol thread, after a rect is decoded */
 void attn_end_update(rfb_client *c, u64 bytes_before, u64 bytes_after);   /* protocol thread */
-void attn_note_input(rfb_client *c, int kind, int fbx, int fby);  /* UI thread; fb coordinates */
+void attn_note_input(rfb_client *c, int kind);   /* UI thread */
 void attn_poll(rfb_client *c, double now);                        /* pacer */
 void attn_session_end(rfb_client *c);                             /* protocol thread, pacer idle */
-bool attn_key_zone(rfb_client *c, double now, rect_t *zone);      /* pacer: typing, zone known */
 
 /* rfb_apple.c: RFB 3.889 dialect */
 bool apple_start_encryption(rfb_client *c);          /* prelude + rekey + record layer */
@@ -278,6 +289,7 @@ bool apple_handle_message(rfb_client *c, u8 type, bool *handled);
 bool apple_arm_pushes(rfb_client *c, u32 interval_us, rect_t r);   /* AutoFBU 0x09 */
 bool apple_send_set_display(rfb_client *c, u32 id);
 bool apple_send_scaling(rfb_client *c, double factor);
+void apple_scaling_broken(rfb_client *c, const char *why);
 bool apple_send_encodings(rfb_client *c);
 
 /* rfb_auth.c */

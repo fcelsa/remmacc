@@ -109,12 +109,21 @@ static bool to_clipboard(HWND owner, const u32 *px, int w, int h)
     return ok;
 }
 
+void shot_base_name(const wchar_t *mac, wchar_t *out, size_t n)
+{
+    SYSTEMTIME t;
+    wchar_t who[48];
+    name_part(mac, who, ARRAY_LEN(who));
+    GetLocalTime(&t);
+    _snwprintf(out, n - 1, L"remmacc-%ls-%04u-%02u-%02u-%02u%02u%02u", who, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+               t.wSecond);
+    out[n - 1] = 0;
+}
+
 bool shot_take(HWND owner, u32 *px, int w, int h, const wchar_t *mac, wchar_t *msg, size_t n)
 {
     int slot = -1;
     shot_job *j;
-    SYSTEMTIME t;
-    wchar_t who[48];
     const wchar_t *dir;
     msg[0] = 0;
     if (!px || w <= 0 || h <= 0 || (u64)w * h > IMG_MAX_PIXELS) {
@@ -136,10 +145,7 @@ bool shot_take(HWND owner, u32 *px, int w, int h, const wchar_t *mac, wchar_t *m
     j->h = h;
     j->clip = to_clipboard(owner, px, w, h);
     wcsncpy(j->dir, dir, ARRAY_LEN(j->dir) - 1);
-    name_part(mac, who, ARRAY_LEN(who));
-    GetLocalTime(&t);
-    _snwprintf(j->base, ARRAY_LEN(j->base) - 1, L"remmacc-%ls-%04u-%02u-%02u-%02u%02u%02u", who, t.wYear, t.wMonth, t.wDay,
-               t.wHour, t.wMinute, t.wSecond);
+    shot_base_name(mac, j->base, ARRAY_LEN(j->base));
     S.thread[slot] = CreateThread(NULL, 0, save_thread, j, 0, NULL);
     if (!S.thread[slot]) {
         free(j->px);

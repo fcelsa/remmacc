@@ -11,9 +11,6 @@
  *    wallpaper, screen saver, full-screen video) and the user is not scrolling or dragging,
  *    live updates are limited to an area around the pointer; the rest of the view is refreshed
  *    every 1.5 s. It ends when the background calms down, or on scroll / drag.
- *  - Input first (option): while the user types, requests cover only the area where keystrokes
- *    were answered (rfb_attn.c), and the whole-view pushes slow down to 1.5 s, so the echo of a
- *    key never waits behind refinements or animations elsewhere. It ends 0.7 s after the last key.
  *  - Request mode (slow link): Apple pushes produce frames whether or not the previous ones were
  *    delivered, so on a slow link they queue up in the path and every later block arrives late
  *    (2026-11-23: a scaling change showed 7.7 s after it was sent). When the pacing interval stays
@@ -69,7 +66,6 @@
 #define MIN_INTERVAL_MS 16.7
 #define MAX_INTERVAL_MS 1000.0
 #define IDLE_WAIT_MS    50.0
-#define ZONE_MAX_PCT    30                        /* input first only for a zone under 30% of the view */
 #define REQ_ENTER_MS    2000.0                    /* slow this long: request mode */
 #define REQ_EXIT_MS     20000.0                   /* good this long: pushes again */
 #define PAUSE_PUSH_MS   30000.0                   /* paused (rfb_set_paused): one push every 30 s */
@@ -85,7 +81,6 @@ void flow_init(rfb_client *c)
     InitializeCriticalSection(&f->cs);
     f->max_fps = c->cfg.max_fps > 0 ? c->cfg.max_fps : 30;
     f->focus_enabled = c->cfg.focus_anim;
-    f->input_enabled = c->cfg.input_first;
 }
 
 void flow_set_active(rfb_client *c, bool active)
@@ -98,13 +93,14 @@ void flow_set_active(rfb_client *c, bool active)
         f->bw = f->avg_bytes = f->avg_cpu = 0;
         f->last_update_ms = rfb_now_ms();
         f->want_req = f->layout_reset = false;
+        f->layout_rearm = false;
         f->transition_ms = 0;
         f->scale_req_milli = 0;
         LeaveCriticalSection(&f->cs);
         f->interval_ms = 1000.0 / (double)f->max_fps;
         f->win_t0 = f->bg_t0 = f->recenter_ms = f->retune_ms = rfb_now_ms();
         f->hot = f->cold = 0;
-        f->focus = f->pushes_armed = f->zone_on = f->reqmode = false;
+        f->focus = f->pushes_armed = f->reqmode = false;
         f->slow_since = f->good_since = 0;
         f->push_us = 0;
         f->samples_valid = false;
@@ -112,7 +108,7 @@ void flow_set_active(rfb_client *c, bool active)
         f->probe_stage = 0;
         f->paused_on = false;          /* a pause still asked for is applied again on this connection */
     } else {
-        f->focus = f->zone_on = false;
+        f->focus = false;
     }
     f->active = active;
     ReleaseSRWLockExclusive(&f->gate);
@@ -142,6 +138,21 @@ void flow_on_layout(rfb_client *c)
     EnterCriticalSection(&f->cs);
     f->layout_reset = true;
     f->transition_ms = rfb_now_ms();
+    LeaveCriticalSection(&f->cs);
+    SetEvent(f->wake);
+}
+
+/*
+ * Monterey repeats an unchanged layout every ~1.6 s while scaled. Ignoring it froze the picture
+ * at the login window for 20-30 s (2026-12-11, 22:48): after each one Monterey waits for the pushes
+ * to be armed again. A full repaint each time, as for a new layout, made keys wait up to 1.4 s:
+ * re-arm and ask for the changes only.
+ */
+void flow_on_same_layout(rfb_client *c)
+{
+    rfb_flow *f = &c->flow;
+    EnterCriticalSection(&f->cs);
+    f->layout_rearm = true;
     LeaveCriticalSection(&f->cs);
     SetEvent(f->wake);
 }
@@ -192,15 +203,6 @@ void flow_note_scroll(rfb_client *c)
 /* ---------- pacer ---------- */
 
 static bool rect_eq(rect_t a, rect_t b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
-
-/* Clips r to v; false if nothing is left. */
-static bool clip_to(rect_t *r, rect_t v)
-{
-    int x0 = MAX(r->x, v.x), y0 = MAX(r->y, v.y), x1 = MIN(r->x + r->w, v.x + v.w), y1 = MIN(r->y + r->h, v.y + v.h);
-    if (x1 <= x0 || y1 <= y0) return false;
-    *r = (rect_t){ x0, y0, x1 - x0, y1 - y0 };
-    return true;
-}
 
 /*
  * Which cells of the picture really changed since the previous call? The Mac's adaptive codec
@@ -299,7 +301,7 @@ static bool pointer_near_centre(rfb_client *c, rect_t v, rect_t r)
 /* Interval for the Apple pushes: slowed to a background refresh while requests drive the updates. */
 static double push_interval(const rfb_flow *f)
 {
-    return f->focus || f->zone_on || f->reqmode ? BG_PUSH_MS : f->interval_ms;
+    return f->focus || f->reqmode ? BG_PUSH_MS : f->interval_ms;
 }
 
 static void enter_focus(rfb_client *c, rfb_flow *f, rect_t v, double now)
@@ -331,7 +333,7 @@ static void exit_focus(rfb_client *c, rfb_flow *f, rect_t v, double now, const c
 static double tick(rfb_client *c, rfb_flow *f)
 {
     double now = rfb_now_ms(), bw, avg_bytes, avg_cpu, last_update, transition, wait = IDLE_WAIT_MS;
-    bool want, layout_reset, quiet, fast;
+    bool want, layout_reset, layout_rearm, quiet, fast;
     LONG scale_req;
     rect_t v;
 
@@ -343,6 +345,8 @@ static double tick(rfb_client *c, rfb_flow *f)
     want = f->want_req;
     layout_reset = f->layout_reset;
     f->layout_reset = false;
+    layout_rearm = f->layout_rearm;
+    f->layout_rearm = false;
     transition = f->transition_ms;
     scale_req = f->scale_req_milli;
     LeaveCriticalSection(&f->cs);
@@ -366,7 +370,7 @@ static double tick(rfb_client *c, rfb_flow *f)
     if (f->paused) {
         if (!f->paused_on) {
             f->paused_on = true;
-            f->focus = f->zone_on = false;
+            f->focus = false;
             f->pushes_armed = false;
             arm(c, f, v, PAUSE_PUSH_MS);
             LOG("flow: paused (the picture comes from the remmacc server): a push every %.0f s, liveness probes",
@@ -387,7 +391,7 @@ static double tick(rfb_client *c, rfb_flow *f)
     if (layout_reset) {
         /* New display layout: back to the whole view, pushes re-armed, full repaint. */
         if (f->focus) LOG("flow: focus mode off (new layout)");
-        f->focus = f->zone_on = false;
+        f->focus = false;
         f->hot = 0;
         changed_cells(c, f);
         f->pushes_armed = false;
@@ -395,6 +399,13 @@ static double tick(rfb_client *c, rfb_flow *f)
         send_req(c, f, false, v);
         f->win_t0 = f->retune_ms = now;
         return wait;
+    }
+    if (layout_rearm) {
+        /* The same layout again (Monterey): the pushes as they were, armed again; changes only. */
+        rect_t r = f->pushes_armed ? f->push_rect : v;
+        f->pushes_armed = false;
+        arm(c, f, r, push_interval(f));
+        send_req(c, f, true, r);
     }
 
     /* Request mode on a slow link. */
@@ -408,7 +419,7 @@ static double tick(rfb_client *c, rfb_flow *f)
             LOG("flow: slow link (interval %.0f ms, link %.2f Mbit/s): request mode, pushes every %.1f s",
                 f->interval_ms, bw * 8.0 / 1000.0, BG_PUSH_MS / 1000.0);
             arm(c, f, v, push_interval(f));
-            if (!f->focus && !f->zone_on) send_req(c, f, true, v);
+            if (!f->focus) send_req(c, f, true, v);
         } else if (f->reqmode && f->good_since && now - f->good_since >= REQ_EXIT_MS) {
             f->reqmode = false;
             LOG("flow: link good again (interval %.0f ms): pushes", f->interval_ms);
@@ -417,7 +428,7 @@ static double tick(rfb_client *c, rfb_flow *f)
     }
 
     /* Re-arm the Apple pushes only when the interval moved a lot (each re-arm is a risk). */
-    if (f->pushes_armed && !f->focus && !f->zone_on && !f->reqmode && now - f->retune_ms >= RETUNE_MS) {
+    if (f->pushes_armed && !f->focus && !f->reqmode && now - f->retune_ms >= RETUNE_MS) {
         double us = f->interval_ms * 1000.0;
         f->retune_ms = now;
         if (dabs(us - (double)f->push_us) > (double)f->push_us * RETUNE_CHANGE) {
@@ -454,39 +465,12 @@ static double tick(rfb_client *c, rfb_flow *f)
         f->focus_rect = focus_around(c, v);
     }
 
-    /* Input first. */
-    {
-        rect_t z;
-        bool want_zone = f->input_enabled && !f->focus && attn_key_zone(c, now, &z) && clip_to(&z, v) &&
-                         (u64)z.w * z.h * 100 <= (u64)v.w * v.h * ZONE_MAX_PCT;
-        if (want_zone && !f->zone_on) {
-            f->zone_on = true;
-            f->zone = z;
-            f->zone_t0 = now;
-            f->zone_reqs = 1;
-            LOG("flow: input first: %dx%d at %d,%d, rest every %.1f s", z.w, z.h, z.x, z.y, BG_PUSH_MS / 1000.0);
-            arm(c, f, v, BG_PUSH_MS);
-            EnterCriticalSection(&f->cs);
-            f->want_req = false;
-            LeaveCriticalSection(&f->cs);
-            want = false;
-            send_req(c, f, true, z);    /* waits at the Mac until the echo of the key is there */
-        } else if (want_zone) {
-            f->zone = z;                /* only the next request moves */
-        } else if (f->zone_on) {
-            f->zone_on = false;
-            LOG("flow: input first off after %.0f ms (%d requests)", now - f->zone_t0, f->zone_reqs);
-            if (!f->focus) arm(c, f, v, push_interval(f));
-            if (f->reqmode) send_req(c, f, true, v);
-        }
-    }
-
     /*
      * With Apple pushes running on the whole view (normal mode) they alone drive the updates:
      * a request on top makes the Mac send the same pixels twice (16% duplicates, 2026-11-22).
-     * Otherwise (focus mode, input first, request mode, before the first layout): one paced request in flight.
+     * Otherwise (focus mode, request mode, before the first layout): one paced request in flight.
      */
-    if (f->pushes_armed && !f->focus && !f->zone_on && !f->reqmode) {
+    if (f->pushes_armed && !f->focus && !f->reqmode) {
         if (want) {
             EnterCriticalSection(&f->cs);
             f->want_req = false;
@@ -498,19 +482,18 @@ static double tick(rfb_client *c, rfb_flow *f)
         if (now - last_update > idle && (f->last_req_ms < last_update || now - f->last_req_ms > STALL_MS))
             send_req(c, f, true, v);
     } else if (want) {
-        double due = f->last_req_ms + (f->reqmode && !f->focus && !f->zone_on ? f->req_iv : f->interval_ms);
+        double due = f->last_req_ms + (f->reqmode && !f->focus ? f->req_iv : f->interval_ms);
         if (now >= due) {
             EnterCriticalSection(&f->cs);
             f->want_req = false;
             LeaveCriticalSection(&f->cs);
-            f->zone_reqs += f->zone_on;
-            send_req(c, f, true, f->focus ? f->focus_rect : f->zone_on ? f->zone : v);
+            send_req(c, f, true, f->focus ? f->focus_rect : v);
         } else {
             wait = MIN(wait, due - now);
         }
     } else if (now - last_update > STALL_MS && now - f->last_req_ms > STALL_MS) {
         /* Nothing for a while: make sure a request is waiting at the Mac (harmless if one is). */
-        send_req(c, f, true, f->focus ? f->focus_rect : f->zone_on ? f->zone : v);
+        send_req(c, f, true, f->focus ? f->focus_rect : v);
     }
 
     /*

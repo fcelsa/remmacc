@@ -2,7 +2,7 @@
 #   .\build.ps1            release build -> build\remmacc.exe
 #   .\build.ps1 -Debug     debug build with symbols, no optimisation
 #   .\build.ps1 -Test      also build and run the self-tests (tests\selftest.c), the GPU decode test (tests\vdec_test.c),
-#                          the audio test (tests\audio_test.c) and the file-transfer test (tests\fx_test.c, with mac\server\files.c)
+#                          the audio test (tests\audio_test.c), the recording test (tests\rec_test.c) and the file-transfer test (tests\fx_test.c, with mac\server\files.c)
 #   .\build.ps1 -Icon      regenerate res\remmacc.ico (tools\mkicon.c) before building
 param([switch]$Debug, [switch]$Test, [switch]$Icon)
 $ErrorActionPreference = "Continue"   # gcc writes warnings to stderr; exit codes are checked
@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force build | Out-Null
 $src = @("src\main.c", "src\rfb.c", "src\rfb_auth.c", "src\rfb_decode.c", "src\rfb_apple.c", "src\rfb_flow.c", "src\rfb_attn.c", "src\mvs.c",
          "src\inflate.c", "src\crypto.c", "src\net.c", "src\keymap.c", "src\render_d3d11.c", "src\fsbar.c",
          "src\canvas.c", "src\connscreen.c", "src\menu.c", "src\notice.c", "src\clip.c", "src\clipsync.c", "src\img.c", "src\log.c",
-         "src\srv_link.c", "src\srv_session.c", "src\noise_cng.c", "src\vdec_mf.c", "src\audio.c", "src\fxeng.c", "src\filexfer.c", "src\shot.c",
+         "src\srv_link.c", "src\srv_session.c", "src\noise_cng.c", "src\vdec_mf.c", "src\audio.c", "src\fxeng.c", "src\filexfer.c", "src\shot.c", "src\rec.c",
          "shared\noise.c", "shared\rmcp.c")
 
 $warn = @("-Wall", "-Wextra", "-Wshadow", "-Wformat=2", "-Wformat-security", "-Wnull-dereference",
@@ -27,7 +27,7 @@ $link = @("-municode", "-mwindows", "-static", "-Wl,--dynamicbase", "-Wl,--nxcom
           "-Wl,--high-entropy-va", "-Wl,--tsaware")
 if (-not $Debug) { $link += "-s" }
 $libs = @("-ld3d11", "-ldxgi", "-ldxguid", "-lws2_32", "-lbcrypt", "-lcomctl32", "-lgdi32",
-          "-luser32", "-lshell32", "-ladvapi32", "-lcrypt32", "-lole32", "-luuid", "-lwindowscodecs", "-lmfplat", "-lmfuuid", "-luxtheme", "-lssp")
+          "-luser32", "-lshell32", "-ladvapi32", "-lcrypt32", "-lole32", "-luuid", "-lwindowscodecs", "-lmfplat", "-lmfreadwrite", "-lmfuuid", "-luxtheme", "-lssp")
 
 if ($Icon) {
     & gcc -std=c11 -O1 -municode tools\mkicon.c src\canvas.c -Isrc -o build\mkicon.exe -lgdi32 -luser32
@@ -79,6 +79,15 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw "audio_test build failed" }
     & .\build\audio_test.exe
     if ($LASTEXITCODE -ne 0) { throw "audio_test FAILED" }
+
+    # Recording round trip: 4 s of synthetic frames and the PC's sound into an MP4, read back (tests\rec_test.c).
+    $rargs = @("-std=c11", "-O1") + $warn + @("tests\rec_test.c", "src\rec.c", "src\shot.c", "src\img.c", "src\log.c",
+               "-Isrc", "-Ishared", "-o", "build\rec_test.exe", "-municode", "-lmfplat", "-lmfreadwrite", "-lmfuuid",
+               "-lole32", "-luuid", "-lshell32", "-lwindowscodecs", "-lgdi32", "-luser32", "-lwinmm")
+    & gcc @rargs
+    if ($LASTEXITCODE -ne 0) { throw "rec_test build failed" }
+    & .\build\rec_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "rec_test FAILED" }
 
     # File transfer: the client's engine against the Mac server's own files.c in a sandbox folder (tests\fx_test.c).
     $fargs = @("-std=c11", "-O1", "-g", "-DFILES_SANDBOX") + $warn + @("tests\fx_test.c", "src\fxeng.c", "mac\server\files.c",

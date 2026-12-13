@@ -39,4 +39,16 @@ bool render_set_video(renderer *r, ID3D11Texture2D *tex, int w, int h, int tex_w
  */
 u32 *render_snapshot(renderer *r, int *w, int *h);
 
+/* The size render_snapshot would return (the picture's own), false when there is no picture. */
+bool render_source_size(renderer *r, int *w, int *h);
+
+/*
+ * Recording: the picture fitted (letterboxed, black bars) into ow x oh and read back one call
+ * late, so the GPU is never waited for. Writes the previous call's frame into out (ow * oh BGRA,
+ * alpha 255) and its picture rectangle into *pic, and returns true; false on the first call after
+ * a size change, or on an error. render_capture_end frees the textures.
+ */
+bool render_capture(renderer *r, int ow, int oh, u32 *out, rect_t *pic);
+void render_capture_end(renderer *r);
+
 #endif

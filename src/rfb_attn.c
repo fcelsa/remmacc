@@ -10,10 +10,8 @@
  *    with new content ("first pixels"), bytes that arrived before it ("ahead": traffic queued in
  *    front of the answer), and time until changes stop ("settled", refinements included).
  *    Events on a screen that was already changing are counted apart ("busy").
- *  - Key zone. Where the answer to a keystroke appeared (the text caret, which the Mac does not
- *    report), kept for input first.
  *
- * Threads: the change map is the protocol thread's; the measurement and the zone are under `cs`
+ * Threads: the change map is the protocol thread's; the measurement is under `cs`
  * (input from the UI thread, updates from the protocol thread, reports from the pacer thread).
  */
 #include <stdio.h>
@@ -31,9 +29,6 @@
 #define NO_ANSWER_MS 3000.0             /* no new content this long after the input: give up */
 #define SETTLE_MS   500.0               /* no change at all this long: the answer is complete */
 #define REPORT_MS   30000.0
-#define ZONE_MARGIN 64                  /* px around the answer to a keystroke */
-#define ZONE_LIFE_MS 10000.0
-#define KEY_HOLD_MS 700.0               /* input first stays on this long after a keystroke */
 
 static const char *const k_kind[ATTN_KINDS] = { "key", "click", "wheel" };
 
@@ -165,7 +160,7 @@ static void finish(rfb_client *c, double now, char *out, size_t cap, const char 
     m->state = 0;
 }
 
-void attn_note_input(rfb_client *c, int kind, int fbx, int fby)
+void attn_note_input(rfb_client *c, int kind)
 {
     rfb_attn *a = &c->attn;
     double now = rfb_now_ms();
@@ -173,11 +168,6 @@ void attn_note_input(rfb_client *c, int kind, int fbx, int fby)
     line[0] = 0;
     EnterCriticalSection(&a->cs);
     a->last_input[kind] = now;
-    if (kind == ATTN_CLICK) {
-        /* A click elsewhere moves the caret: forget the key zone (keep it for a click inside it). */
-        if (fbx < a->zone.x || fby < a->zone.y || fbx >= a->zone.x + a->zone.w || fby >= a->zone.y + a->zone.h)
-            a->zone_ms = 0;
-    }
     if (a->m.state == 2) finish(c, now, line, sizeof line, "new input");
     if (!a->m.state) {
         attn_meas *m = &a->m;
@@ -217,20 +207,6 @@ void attn_end_update(rfb_client *c, u64 bytes_before, u64 bytes_after)
             if (!m->busy) {
                 add_stat(&a->stats[m->kind].first, m->first_ms);
                 add_stat(&a->stats[m->kind].ahead, m->ahead / 1024.0);
-            }
-            /* The answer to a keystroke shows where the caret is. */
-            if (m->kind == ATTN_KEY && (u64)box.w * box.h * 8 <= (u64)c->fb_w * c->fb_h) {
-                rect_t z = { MAX(0, box.x - ZONE_MARGIN), MAX(0, box.y - ZONE_MARGIN), 0, 0 };
-                z.w = MIN(c->fb_w, box.x + box.w + ZONE_MARGIN) - z.x;
-                z.h = MIN(c->fb_h, box.y + box.h + ZONE_MARGIN) - z.y;
-                if (a->zone_ms > 0 && now - a->zone_ms < ZONE_LIFE_MS) {
-                    /* Typing along a line: grow the zone while it stays small. */
-                    int x0 = MIN(z.x, a->zone.x), y0 = MIN(z.y, a->zone.y);
-                    int x1 = MAX(z.x + z.w, a->zone.x + a->zone.w), y1 = MAX(z.y + z.h, a->zone.y + a->zone.h);
-                    if ((u64)(x1 - x0) * (y1 - y0) * 6 <= (u64)c->fb_w * c->fb_h) z = (rect_t){ x0, y0, x1 - x0, y1 - y0 };
-                }
-                a->zone = z;
-                a->zone_ms = now;
             }
         } else {
             m->updates_ahead++;
@@ -306,22 +282,10 @@ void attn_session_end(rfb_client *c)
     memset(a->stats, 0, sizeof a->stats);
     memset(a->reported, 0, sizeof a->reported);
     memset(a->last_input, 0, sizeof a->last_input);
-    a->zone_ms = a->bg_change_ms = a->report_ms = 0;
+    a->bg_change_ms = a->report_ms = 0;
     LeaveCriticalSection(&a->cs);
     free(a->samples);              /* the next session starts from a fresh framebuffer */
     a->samples = NULL;
     a->up_content = a->up_refine = 0;
 }
 
-/* Pacer: the key zone, while the user is typing (keystroke within KEY_HOLD_MS, zone still fresh). */
-bool attn_key_zone(rfb_client *c, double now, rect_t *zone)
-{
-    rfb_attn *a = &c->attn;
-    bool on;
-    EnterCriticalSection(&a->cs);
-    on = a->last_input[ATTN_KEY] > 0 && now - a->last_input[ATTN_KEY] < KEY_HOLD_MS &&
-         a->zone_ms > 0 && now - a->zone_ms < ZONE_LIFE_MS;
-    if (on) *zone = a->zone;
-    LeaveCriticalSection(&a->cs);
-    return on;
-}

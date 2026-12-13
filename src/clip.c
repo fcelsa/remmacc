@@ -29,21 +29,27 @@ int clip_parse(const u8 *buf, size_t len, clip_flavor *out, int max)
     if (!take32(&p, end, &count) || count > 1024) return -1;
     for (u32 i = 0; i < count; i++) {
         u32 ulen, reserved, aliases, dlen;
-        const u8 *uti;
+        const u8 *uti, *ap, *ae;
         if (!take32(&p, end, &ulen) || ulen > 1024) return -1;
         uti = p;
         if (!skip(&p, end, ulen) || !take32(&p, end, &reserved) || !take32(&p, end, &aliases) || aliases > 256)
             return -1;
+        ap = p;
         for (u32 a = 0; a < aliases; a++) {
             u32 k, v;
             if (!take32(&p, end, &k) || !skip(&p, end, k) || !take32(&p, end, &v) || !skip(&p, end, v)) return -1;
         }
+        ae = p;
         if (!take32(&p, end, &dlen) || (size_t)(end - p) < dlen) return -1;
         if ((int)n < max && ulen < sizeof out[0].uti) {
             memcpy(out[n].uti, uti, ulen);
             out[n].uti[ulen] = 0;
             out[n].data = p;
             out[n].len = dlen;
+            out[n].reserved = reserved;
+            out[n].aliases = aliases;
+            out[n].alias_p = ap;
+            out[n].alias_len = (u32)(ae - ap);
             n++;
         }
         p += dlen;
@@ -58,20 +64,67 @@ const clip_flavor *clip_find(const clip_flavor *f, int n, const char *uti)
     return NULL;
 }
 
+/*
+ * The aliases the Mac itself puts on each flavour, in its order. macOS 26 accepts flavours without
+ * them, Monterey ignored every such archive (2026-12-08). Values: the lengths seen in the Mac's own
+ * archives on macOS 12 and 26 (2026-12-10) and Apple's type declarations.
+ */
+typedef struct { const char *uti; const char *kv[8]; } uti_aliases;
+static const uti_aliases ALIASES[] = {
+    { CLIP_UTI_TEXT, { "com.apple.ostype", "utf8", "com.apple.nspboard-type", "NSStringPboardType",
+                       "public.mime-type", "text/plain;charset=utf-8" } },
+    { CLIP_UTI_RTF,  { "com.apple.ostype", "RTF ", "public.mime-type", "text/rtf",
+                       "com.apple.nspboard-type", "NeXT Rich Text Format v1.0 pasteboard type",
+                       "public.filename-extension", "rtf" } },
+    { CLIP_UTI_PNG,  { "com.apple.ostype", "PNGf", "public.mime-type", "image/png",
+                       "com.apple.nspboard-type", "Apple PNG pasteboard type",
+                       "public.filename-extension", "png" } },
+    { CLIP_UTI_HTML, { "com.apple.ostype", "HTML", "public.mime-type", "text/html",
+                       "com.apple.nspboard-type", "Apple HTML pasteboard type",
+                       "public.filename-extension", "html" } },
+};
+
+static const uti_aliases *aliases_of(const char *uti)
+{
+    for (size_t i = 0; i < ARRAY_LEN(ALIASES); i++)
+        if (!strcmp(ALIASES[i].uti, uti)) return &ALIASES[i];
+    return NULL;
+}
+
+static size_t alias_bytes(const uti_aliases *a, u32 *count)
+{
+    size_t n = 0;
+    *count = 0;
+    for (int k = 0; a && k < 8 && a->kv[k]; k += 2) {
+        n += 4 + strlen(a->kv[k]) + 4 + strlen(a->kv[k + 1]);
+        (*count)++;
+    }
+    return n;
+}
+
 u8 *clip_build(const clip_flavor *f, int n, size_t *outlen)
 {
     size_t total = 4, o = 0;
+    u32 na;
     u8 *out;
-    for (int i = 0; i < n; i++) total += 4 + strlen(f[i].uti) + 4 + 4 + 4 + f[i].len;
+    for (int i = 0; i < n; i++)
+        total += 4 + strlen(f[i].uti) + 4 + 4 + alias_bytes(aliases_of(f[i].uti), &na) + 4 + f[i].len;
     if (!(out = malloc(total))) return NULL;
     wr32(out, (u32)n);
     o = 4;
     for (int i = 0; i < n; i++) {
         u32 ul = (u32)strlen(f[i].uti);
+        const uti_aliases *a = aliases_of(f[i].uti);
         wr32(out + o, ul); o += 4;
         memcpy(out + o, f[i].uti, ul); o += ul;
-        wr32(out + o, 0); o += 4;               /* reserved */
-        wr32(out + o, 0); o += 4;               /* no aliases */
+        wr32(out + o, 0); o += 4;               /* reserved: 0 in every archive the Mac sent */
+        alias_bytes(a, &na);
+        wr32(out + o, na); o += 4;
+        for (int k = 0; a && k < 8 && a->kv[k]; k++) {
+            u32 l = (u32)strlen(a->kv[k]);
+            wr32(out + o, l); o += 4;
+            memcpy(out + o, a->kv[k], l); o += l;
+        }
         wr32(out + o, f[i].len); o += 4;
         if (f[i].len) memcpy(out + o, f[i].data, f[i].len);
         o += f[i].len;
@@ -103,27 +156,31 @@ char *clip_rtf_from_text(const wchar_t *w, size_t max_bytes, size_t *outlen)
     return out;
 }
 
+/*
+ * Framed like Apple's viewer (zDesk's notes, 2026-12-11: "level 9, one sync flush"): the level-9
+ * header, then stored blocks that are never final, then the sync flush's empty stored block, and no
+ * Adler-32. Until 2026-12-11 the stream was finished (last block final, Adler-32): macOS 26 took it,
+ * Monterey ignored it.
+ */
 u8 *clip_zlib_stored(const u8 *src, size_t n, size_t *outlen)
 {
-    size_t blocks = n / 65535 + 1, cap = 2 + blocks * 5 + n + 4, o = 0;
-    u32 a = 1, b = 0;
+    size_t blocks = n / 65535 + 1, cap = 2 + blocks * 5 + n + 5, o = 0;
     u8 *out = malloc(cap);
     if (!out) return NULL;
     out[o++] = 0x78;
-    out[o++] = 0x01;
-    do {
+    out[o++] = 0xDA;                                    /* deflate, 32K window, level 9 */
+    while (n) {
         size_t k = MIN(n, (size_t)65535);
-        out[o++] = (u8)(n <= 65535);                    /* BFINAL on the last block, BTYPE 00 (stored) */
+        out[o++] = 0;                                   /* BFINAL 0, BTYPE 00 (stored) */
         out[o++] = (u8)k; out[o++] = (u8)(k >> 8);
         out[o++] = (u8)~k; out[o++] = (u8)(~k >> 8);
-        if (k) memcpy(out + o, src, k);
-        for (size_t i = 0; i < k; i++) { a = (a + src[i]) % 65521; b = (b + a) % 65521; }
+        memcpy(out + o, src, k);
         o += k;
         src += k;
         n -= k;
-    } while (n);
-    wr32(out + o, (b << 16) | a);                       /* Adler-32 of the data */
-    *outlen = o + 4;
+    }
+    memcpy(out + o, "\x00\x00\x00\xff\xff", 5);        /* sync flush: empty stored block */
+    *outlen = o + 5;
     return out;
 }
 

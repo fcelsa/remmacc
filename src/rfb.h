@@ -77,7 +77,6 @@ typedef struct rfb_config {
     int quality;              /* enum rfb_quality */
     int max_fps;              /* upper bound on updates per second (0 = 30) */
     bool focus_anim;          /* while the whole screen animates, prioritise the area around the pointer */
-    bool input_first;         /* while typing, ask only for the area where keystrokes are answered */
 } rfb_config;
 
 typedef struct rfb_stats {
@@ -133,7 +132,7 @@ void rfb_request_refresh(rfb_client *c);
 void rfb_set_server_scale(rfb_client *c, double factor);   /* Apple only */
 void rfb_set_quality(rfb_client *c, int quality);          /* Apple only */
 /* Flow control: maximum updates per second, focus mode during full-screen animations, input first. */
-void rfb_set_flow(rfb_client *c, int max_fps, bool focus_anim, bool input_first);
+void rfb_set_flow(rfb_client *c, int max_fps, bool focus_anim);
 /*
  * Paused: the picture comes from elsewhere (the remmacc server's video). No requests and no
  * frame pushes, only one push every 30 s and the small liveness probes, so a Mac that stops
@@ -150,6 +149,7 @@ typedef struct rfb_display_info {
     bool main;
     int w, h;                 /* pixels as encoded (after Mac-side scaling) */
     double scale;             /* Mac-side scaling in effect: native size = w / scale */
+    double density;           /* pixels per point: 2 on a Retina display (0 or 1 otherwise) */
 } rfb_display_info;
 int  rfb_get_displays(rfb_client *c, rfb_display_info *out, int max, u32 *shown);   /* returns the count */
 void rfb_select_display(rfb_client *c, u32 id);            /* 0 = the main display; kept across reconnects */

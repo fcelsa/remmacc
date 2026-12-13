@@ -415,7 +415,38 @@ static bool ensure_cache(DWORD timeout_ms)
         s.nfl = clip_parse(s.cache, s.cache_len, s.fl, CLIP_MAX_FLAVORS);
         if (s.nfl < 0) { LOG("clip: malformed pasteboard archive (%zu bytes)", s.cache_len); s.nfl = 0; }
     }
-    for (int i = 0; i < s.nfl && log_enabled(); i++) LOG("clip: Mac flavour %s, %u bytes", s.fl[i].uti, s.fl[i].len);
+    for (int i = 0; i < s.nfl && log_enabled(); i++) {
+        /*
+         * The archive's structure, never its content: Monterey ignores the archives we send (2026-12-08,
+         * no "pasteboard changed" after any of them), and its own archives show what it expects.
+         * Alias names are type names; only the length of their values is logged.
+         */
+        char al[384] = "";
+        size_t o = 0;
+        const u8 *p = s.fl[i].alias_p, *end = p + s.fl[i].alias_len;
+        for (u32 a = 0; a < s.fl[i].aliases && p && end - p >= 4 && o < sizeof al - 1; a++) {
+            u32 k = rd32(p), v;
+            if ((size_t)(end - p - 4) < k + 4) break;
+            v = rd32(p + 4 + k);
+            if ((size_t)(end - p - 8 - k) < v) break;
+            const char *key = (const char *)p + 4, *val = (const char *)p + 8 + k;
+            bool show = v <= 48;                     /* type names only: these four keys, printable */
+            for (u32 b = 0; show && b < v; b++) show = val[b] >= 0x20 && val[b] < 0x7f;
+            show = show && ((k == 16 && !memcmp(key, "com.apple.ostype", 16)) ||
+                            (k == 16 && !memcmp(key, "public.mime-type", 16)) ||
+                            (k == 23 && !memcmp(key, "com.apple.nspboard-type", 23)) ||
+                            (k == 25 && !memcmp(key, "public.filename-extension", 25)));
+            if (show)
+                o += (size_t)snprintf(al + o, sizeof al - o, "%s%.*s=\"%.*s\"", a ? ", " : "", (int)MIN(k, 48u), key,
+                                      (int)v, val);
+            else
+                o += (size_t)snprintf(al + o, sizeof al - o, "%s%.*s=(%u bytes)", a ? ", " : "", (int)MIN(k, 48u),
+                                      key, v);
+            p += 8 + k + v;
+        }
+        LOG("clip: Mac flavour %s, %u bytes, reserved 0x%08x, %u aliases%s%s", s.fl[i].uti, s.fl[i].len,
+            s.fl[i].reserved, s.fl[i].aliases, al[0] ? ": " : "", al);
+    }
     return true;
 }
 

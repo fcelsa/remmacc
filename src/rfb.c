@@ -356,7 +356,7 @@ static void ptr_flush_now(rfb_client *c)
     ReleaseSRWLockShared(&c->flow.gate);
 }
 
-static void pointer_out(rfb_client *c, int x, int y, u8 buttons, double scale);
+static void pointer_out(rfb_client *c, int x, int y, u8 buttons);
 
 void rfb_send_pointer(rfb_client *c, int x, int y, u8 buttons)
 {
@@ -370,7 +370,7 @@ void rfb_send_pointer(rfb_client *c, int x, int y, u8 buttons)
         x = (int)(x / scale + 0.5);
         y = (int)(y / scale + 0.5);
     }
-    pointer_out(c, x, y, buttons, scale);
+    pointer_out(c, x, y, buttons);
 }
 
 void rfb_send_pointer_native(rfb_client *c, int x, int y, u8 buttons)
@@ -381,11 +381,11 @@ void rfb_send_pointer_native(rfb_client *c, int x, int y, u8 buttons)
     if (!(scale > 0 && scale <= 1)) scale = 1;
     x += (int)(c->crop_x / scale + 0.5);
     y += (int)(c->crop_y / scale + 0.5);
-    pointer_out(c, x, y, buttons, scale);
+    pointer_out(c, x, y, buttons);
 }
 
-/* x, y: unscaled coordinates of the whole remote desktop; scale: the one in effect (for attn). */
-static void pointer_out(rfb_client *c, int x, int y, u8 buttons, double scale)
+/* x, y: unscaled coordinates of the whole remote desktop. */
+static void pointer_out(rfb_client *c, int x, int y, u8 buttons)
 {
     u8 mask, old;
     mask = buttons;
@@ -400,7 +400,7 @@ static void pointer_out(rfb_client *c, int x, int y, u8 buttons, double scale)
     InterlockedExchange(&c->last_ptr_x, x);
     InterlockedExchange(&c->last_ptr_y, y);
     old = (u8)InterlockedExchange(&c->last_buttons, mask);
-    if (mask & ~old & 7) attn_note_input(c, ATTN_CLICK, (int)(x * scale + 0.5), (int)(y * scale + 0.5));
+    if (mask & ~old & 7) attn_note_input(c, ATTN_CLICK);
     flow_note_pointer(c, x, y, buttons);
     /* Gate first, then ptr_cs: the same order as the pacer, which flushes with the gate held. */
     AcquireSRWLockShared(&c->flow.gate);
@@ -453,10 +453,7 @@ void rfb_send_scroll(rfb_client *c, int dx, int dy, int points_per_notch)
     if (points_per_notch <= 0) points_per_notch = 120;
     ptr_flush_now(c);
     flow_note_scroll(c);
-    {
-        double s = c->ptr_scale_milli > 0 ? c->ptr_scale_milli / 1000.0 : 1.0;
-        attn_note_input(c, ATTN_WHEEL, (int)(c->last_ptr_x * s + 0.5), (int)(c->last_ptr_y * s + 0.5));
-    }
+    attn_note_input(c, ATTN_WHEEL);
     EnterCriticalSection(&c->scroll_cs);
     /* Accumulate in points*120 so high-resolution wheels and touchpads keep their fractions.
        On the wire the Mac counts up and left as positive. */
@@ -496,14 +493,12 @@ void rfb_send_key(rfb_client *c, u32 keysym, bool down)
     u8 m[8];
     if (!c || c->cfg.view_only || !keysym) return;
     /* Modifiers change nothing on screen by themselves: not an input to time. */
-    if (down && !(keysym >= 0xffe1 && keysym <= 0xffee)) attn_note_input(c, ATTN_KEY, -1, -1);
+    if (down && !(keysym >= 0xffe1 && keysym <= 0xffee)) attn_note_input(c, ATTN_KEY);
     m[0] = 4;
     m[1] = down ? 1 : 0;
     m[2] = m[3] = 0;
     wr32(m + 4, keysym);
     rfb_send_gated(c, m, sizeof m);
-    /* Input first: the request for the caret area should follow the key at once, not at the next tick. */
-    if (down && c->flow.input_enabled && c->flow.wake) SetEvent(c->flow.wake);
 }
 
 void rfb_request_refresh(rfb_client *c)
@@ -518,6 +513,7 @@ void rfb_request_refresh(rfb_client *c)
 void rfb_set_server_scale(rfb_client *c, double factor)
 {
     if (!c || !c->apple) return;
+    if (c->no_server_scale) factor = 1;          /* see apple_scaling_broken */
     c->cfg.server_scale = factor;
     AcquireSRWLockShared(&c->flow.gate);
     if (c->flow.active && apple_send_scaling(c, factor)) flow_note_scale(c, factor);
@@ -540,12 +536,11 @@ void rfb_set_paused(rfb_client *c, bool paused)
     if (InterlockedExchange(&c->flow.paused, paused ? 1 : 0) != (paused ? 1 : 0) && c->flow.wake) SetEvent(c->flow.wake);
 }
 
-void rfb_set_flow(rfb_client *c, int max_fps, bool focus_anim, bool input_first)
+void rfb_set_flow(rfb_client *c, int max_fps, bool focus_anim)
 {
     if (!c) return;
     InterlockedExchange(&c->flow.max_fps, max_fps > 0 ? max_fps : 30);
     InterlockedExchange(&c->flow.focus_enabled, focus_anim);
-    InterlockedExchange(&c->flow.input_enabled, input_first);
     if (c->flow.wake) SetEvent(c->flow.wake);
 }
 
@@ -668,6 +663,14 @@ static bool handshake(rfb_client *c)
             LOG("extended server init: flags=0x%08x%s", flags, (flags & 1) ? " (solo osservazione)" : "");
             log_hex("client message bitmap", field + 6, 16);
             memcpy(c->srv_msgs, field + 6, 16);
+            /*
+             * 2026-12-11: Monterey's Mac-side scaling is broken (see apple_scaling_broken), and it
+             * shows from the start: flags 0x02, against 0x52 on macOS 26. Without bits 0x50 the Mac
+             * is asked for 1.0 from the prelude on, so not even the first seconds flash black.
+             * Provisional: macOS 13-15 still to be checked.
+             */
+            if (c->apple && !(flags & 0x50) && !InterlockedExchange(&c->no_server_scale, 1))
+                LOG("apple: an older Screen Sharing (flags 0x%x): no Mac-side scaling, the PC scales the picture", flags);
             snprintf(name, sizeof name, "%.*s", (int)MIN(nlen - 22, (u32)sizeof name - 1), (const char *)field + 22);
         } else {
             snprintf(name, sizeof name, "%.*s", (int)MIN(nlen, (u32)sizeof name - 1), (const char *)field);
@@ -691,6 +694,55 @@ static bool handshake(rfb_client *c)
 
 /* ---------- message loop ---------- */
 
+/* The last rect of this update is done: how many bytes it took, header included. */
+static void seen_close(rfb_client *c, u64 bytes0)
+{
+    if (c->nseen) {
+        u32 k = (c->nseen - 1) % 16;
+        c->seen[k].len = (u32)(c->conn.consumed - bytes0 - c->seen[k].at);
+    }
+}
+
+/*
+ * The stream went out of step: the last 16 rect headers across updates, then the next 48 bytes of
+ * the stream (the session ends anyway). 2026-12-11, Monterey: three times the same bad header, always
+ * the first of its update, right after a layout and a Raw rect in the update before.
+ */
+static void log_seen(rfb_client *c, u32 nrects, u32 i)
+{
+    u8 next[48];
+    if (!log_enabled()) return;
+    LOG("update %u of %u rects went out of step at rect %u; last headers (update, rects, offset, bytes):",
+        c->nupd, nrects, i + 1);
+    for (u32 k = c->nseen > 16 ? c->nseen - 16 : 0; k < c->nseen; k++) {
+        char label[64];
+        snprintf(label, sizeof label, "  upd %u/%u at +%u, %u bytes", c->seen[k % 16].upd, c->seen[k % 16].nrects,
+                 c->seen[k % 16].at, c->seen[k % 16].len);
+        log_hex(label, c->seen[k % 16].hdr, 12);
+    }
+    if (rfb_read(c, next, sizeof next)) log_hex("  the next 48 bytes", next, sizeof next);
+}
+
+/*
+ * 2026-12-11: on Monterey the picture flashes black for a moment, several times a session. Logs
+ * every rect of a quarter of the picture or more that decoded (almost) all black, to tell whether
+ * the black comes from the Mac and after what. 16x16 samples; protocol thread (the fb's only writer).
+ */
+static void dark_check(rfb_client *c, int x, int y, int w, int h, i32 enc, u32 i, u32 nrects)
+{
+    int dark = 0;
+    if (!log_enabled() || (double)w * h < 0.25 * c->fb_w * c->fb_h || c->dark_rects >= 30) return;
+    for (int j = 0; j < 16; j++)
+        for (int k = 0; k < 16; k++) {
+            u32 p = c->fb[(size_t)(y + (h - 1) * j / 15) * c->fb_w + (x + (w - 1) * k / 15)];
+            if ((p & 0xFF) < 12 && ((p >> 8) & 0xFF) < 12 && ((p >> 16) & 0xFF) < 12) dark++;
+        }
+    if (dark < 243) return;                         /* 95% of 256 */
+    c->dark_rects++;
+    LOG("dark rect: %dx%d at %d,%d, enc %d, %d/256 samples black (update %u, rect %u of %u)", w, h, x, y,
+        (int)enc, dark, c->nupd, i + 1, nrects);
+}
+
 static bool handle_update(rfb_client *c)
 {
     u8 hdr[12];
@@ -704,11 +756,22 @@ static bool handle_update(rfb_client *c)
 
     /* The next request is paced by the flow controller (rfb_flow.c) once this update is in. */
 
+    c->nupd++;
     for (u32 i = 0; i < nrects; i++) {
         int x, y, w, h;
         i32 enc;
         bool ok;
+        u64 before = c->conn.consumed;
+        if (i) seen_close(c, bytes0);
         if (!rfb_read(c, hdr, 12)) return false;
+        {
+            u32 k = c->nseen++ % 16;
+            c->seen[k].upd = c->nupd;
+            c->seen[k].nrects = nrects;
+            c->seen[k].at = (u32)(before - bytes0);
+            c->seen[k].len = 0;
+            memcpy(c->seen[k].hdr, hdr, 12);
+        }
         x = rd16(hdr); y = rd16(hdr + 2); w = rd16(hdr + 4); h = rd16(hdr + 6);
         enc = (i32)rd32(hdr + 8);
 
@@ -726,20 +789,68 @@ static bool handle_update(rfb_client *c)
             if (r < 0) return false;
             if (r > 0) continue;
         }
-        if ((u32)x + (u32)w > (u32)c->fb_w || (u32)y + (u32)h > (u32)c->fb_h)
+        if ((u32)x + (u32)w > (u32)c->fb_w || (u32)y + (u32)h > (u32)c->fb_h) {
+            /*
+             * 2026-12-08, M4 at scale 0.250 (1280x720): a 1011 rect at 1272,24 with width 0xFFF9 (-7),
+             * the codec's last tile column. The body is length-prefixed: skip it and keep going.
+             */
+            if (enc == RFB_ENC_APPLE_ADAPTIVE) {
+                u8 lb[4];
+                u32 len;
+                if (!rfb_read(c, lb, 4)) return false;
+                len = rd32(lb);
+                if (len <= RFB_MAX_CHUNK) {
+                    if (!rfb_skip(c, len)) return false;
+                    if (c->bad_rects++ < 5)
+                        LOG("apple: 1011 rect outside the %dx%d picture skipped (%d,%d %dx%d, %u bytes)",
+                            c->fb_w, c->fb_h, x, y, w, h, len);
+                    continue;
+                }
+            }
+            log_seen(c, nrects, i);
             return rfb_fail(c, "Rettangolo fuori schermo (%d,%d %dx%d, enc %d)", x, y, w, h, (int)enc);
+        }
         /*
          * Only the encodings remmacc asks for (rfb_apple.c): the adaptive codec, thousands of
          * colours, ZRLE / zlib / raw for full quality. Anything else ends the session.
          * Empty rects still go through the decoder: zlib streams must stay in sync.
          */
         switch (enc) {
-        case RFB_ENC_RAW:             ok = rfb_dec_raw(c, x, y, w, h); break;
+        case RFB_ENC_RAW:
+            /*
+             * Monterey, 2026-12-11: after a layout or a cursor it sends an all-zero header (Raw, 0x0 at
+             * 0,0) followed by a u32 length and that many bytes (9, the same 9 each time), then a normal
+             * update. Read as a bodyless Raw rect, the next bytes went out of step (3 times out of 3;
+             * macOS 15 and 26 never send Raw). On Apple's dialect a 0x0 Raw rect is skipped by its length.
+             */
+            if (c->apple && w == 0 && h == 0) {
+                u8 lb[4], body[32];
+                u32 len;
+                if (!rfb_read(c, lb, 4)) return false;
+                len = rd32(lb);
+                if (len > 65536) {
+                    log_seen(c, nrects, i);
+                    return rfb_fail(c, "Rettangolo Apple vuoto con %u byte di dati", len);
+                }
+                if (!rfb_read(c, body, MIN(len, (u32)sizeof body)) || !rfb_skip(c, len - MIN(len, (u32)sizeof body)))
+                    return false;
+                if (c->empty_raw >= 1 && c->cfg.server_scale < 1) apple_scaling_broken(c, "empty Raw rects");
+                if (c->empty_raw++ < 50) {
+                    char label[64];
+                    snprintf(label, sizeof label, "apple: empty Raw rect with %u bytes (update %u)", len, c->nupd);
+                    log_hex(label, body, MIN(len, (u32)sizeof body));
+                }
+                continue;
+            }
+            LOG("raw rect %dx%d at %d,%d (update %u, rect %u of %u)", w, h, x, y, c->nupd, i + 1, nrects);
+            ok = rfb_dec_raw(c, x, y, w, h);
+            break;
         case RFB_ENC_ZLIB:            ok = rfb_dec_zlib(c, x, y, w, h); break;
         case RFB_ENC_ZRLE:            ok = rfb_dec_zrle(c, x, y, w, h); break;
         case RFB_ENC_APPLE_ADAPTIVE:  ok = rfb_dec_apple_adaptive(c, x, y, w, h); break;
         case RFB_ENC_APPLE_THOUSANDS: ok = rfb_dec_apple_rgb555(c, x, y, w, h); break;
         default:
+            log_seen(c, nrects, i);
             return rfb_fail(c, "Encoding sconosciuto %d (0x%x)", (int)enc, (unsigned)enc);
         }
         if (!ok) return false;
@@ -748,9 +859,11 @@ static bool handle_update(rfb_client *c)
         InterlockedExchange(&c->last_encoding, enc);
         InterlockedIncrement64(&c->rects);
         rfb_mark_dirty(c, x, y, w, h);
+        if (w > 0 && h > 0) dark_check(c, x, y, w, h, enc, i, nrects);
         c->sum_px += (u64)w * (u64)h;
         if (w && h) mark_established(c);
     }
+    if (nrects) seen_close(c, bytes0);
     if (layout_changed) { mark_established(c); flow_on_layout(c); }
     InterlockedIncrement64(&c->updates);
     commit_frame(c);
@@ -838,6 +951,10 @@ static void reset_attempt(rfb_client *c)
     memset(c->srv_msgs, 0, sizeof c->srv_msgs);
     c->ndisplays = 0;
     c->current_display = 0;
+    c->layout_sig_len = 0;
+    c->layout_same = c->layout_idle_same = 0;
+    c->layout_ms = c->scale_sent_ms = 0;
+    c->dark_rects = 0;
     c->requested_display = 0;
     c->scroll_rem_x = c->scroll_rem_y = 0;
     c->ptr_pending = false;

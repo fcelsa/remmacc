@@ -19,6 +19,8 @@ bool shot_take(HWND owner, u32 *px, int w, int h, const wchar_t *mac, wchar_t *m
 void shot_finished(LPARAM lp, wchar_t *msg, size_t n);
 /* The folder screenshots go to (Pictures\remmacc), or an empty string. */
 const wchar_t *shot_folder(void);
+/* "remmacc-<Mac>-YYYY-MM-DD-HHMMSS" (no extension), also for recordings. */
+void shot_base_name(const wchar_t *mac, wchar_t *out, size_t n);
 void shot_shutdown(void);            /* waits for saves still running (at quit) */
 
 #endif

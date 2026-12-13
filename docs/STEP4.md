@@ -225,3 +225,43 @@ the Mac still show details only (the preview reads 64 KB there).
 
 **Mac rebuild needed** (files.c, trash.m, sysinfo.m level 3, build.sh): `git pull`, then
 `sh build.sh` in the Mac's Terminal. The client works with the old server too, without F8 there.
+
+## 11. 4c as implemented (2026-12-13)
+
+Changes against sections 3 and 8, decided by the user on 2026-12-13:
+
+- **Sound from the PC**, not the Mac's AAC units. Screen Sharing (RFB 3.889) carries no sound; only
+  High Performance mode does, on an undocumented channel. The recording takes what the PC plays
+  (WASAPI loopback of the default output, so the Mac's sound too when the remmacc server sends it)
+  and, as an option in the ⋯ menu, the microphone. One mix, AAC LC 48 kHz stereo, 192 kbit/s.
+- **Widest compatibility** (user): plain MP4, not fragmented; H.264 High profile, 4:2:0, at a
+  **constant 30 frames per second** (a still screen repeats the last frame, which costs almost
+  nothing in H.264). The file is complete once the recording stops: stop, disconnect or quit.
+  A crash of remmacc or of the PC mid-recording loses that file.
+
+How it works:
+
+- `render_capture` (render_d3d11.c): the picture fitted into the recording's size (fixed at the
+  start: the picture's size, even, 3840x2160 at most; later changes letterboxed) on the GPU, read
+  back one frame late through two staging textures, so the GPU is never waited for.
+- main.c: every 15 ms while recording, a frame when one is due (30 per second); the Mac's pointer
+  is drawn in on the CPU from the cursor image the client already has, where the local pointer was
+  last seen over the picture.
+- rec.c: a writer thread owns the Media Foundation sink writer (hardware transforms allowed:
+  the GPU's encoder when there is one; RGB32 in, the sink writer converts); an audio thread
+  captures, places each packet on the recording's timeline by its QPC time (silence where nothing
+  played), mixes 200 ms behind real time and, at the stop, up to the stop.
+- Disk: 2 GB free needed to start; checked every 10 s, the recording stops below 1 GB.
+- Bar: the record button next to the screenshot (red while recording), the label starts with
+  `● REC h:mm:ss`; `Ctrl+Alt+R`; ⋯ menu: start/stop and "Registra anche il microfono".
+- tests/rec_test.c (in `build.ps1 -Test`): 4 s of synthetic frames and the PC's sound, read back
+  with the source reader (H.264 at the size, 30 fps, AAC, duration). `--tone` plays a quiet
+  440 Hz tone from 1 to 2 s; on the dev PC it is found in the file at 1.0–2.1 s (ffmpeg band-pass).
+  At 2560x1440 the dev PC uses the GPU's encoder.
+
+Not done yet (from sections 3 and 8):
+
+- the pause at the lock screen: the lock is not reliably known on Screen Sharing (cursor hidden
+  also comes while typing); the lock screen is recorded as it is;
+- the red mark at the top centre in full screen while the bar is hidden;
+- a recording goes on through an automatic reconnection only until `disconnect()`, which stops it.

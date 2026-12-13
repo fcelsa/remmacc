@@ -20,7 +20,6 @@
 #define ID_QUAL_FULL       1062
 #define ID_IMGQ_FIRST      1100      /* 1100..1102: image quality of the server's video (SRVS_QUALITY_*) */
 #define ID_FOCUS_ANIM      1110
-#define ID_INPUT_FIRST     1111      /* while typing, the caret area first */
 #define ID_SLOW_SCALE      1112      /* Auto: smaller picture from the Mac on a slow link */
 #define ID_SRV_PAIR        1114      /* pair the remmacc server (string from the clipboard) */
 #define ID_SRV_FORGET      1115      /* forget the remmacc server of this host */
@@ -41,6 +40,8 @@
 #define ID_AUDIO_OFF       1184
 #define ID_FILES           1185      /* the file-transfer window */
 #define ID_SHOT            1186      /* screenshot of the Mac (step 4a) */
+#define ID_REC             1187      /* screen recording on/off (step 4c) */
+#define ID_REC_MIC         1188      /* recordings take the microphone too */
 #define ID_FULLSCREEN      1010
 #define ID_FIT_WINDOW      1014
 #define ID_REFRESH         1015

@@ -319,6 +319,8 @@ static void test_clip(void)
     n = clip_parse(arch, alen, out, 4);
     CHECK(n == 2 && !strcmp(out[1].uti, CLIP_UTI_PNG) && out[1].len == sizeof png &&
           !memcmp(out[0].data, "ciao\nMac", 8), "clip archive round trip (%d)", n);
+    CHECK(n == 2 && out[0].aliases == 3 && out[1].aliases == 4 && out[0].alias_len == 4 + 16 + 4 + 4 + 4 + 23 + 4 + 18 + 4 + 16 + 4 + 24,
+          "clip archive: the Mac's aliases on our flavours (%u, %u)", n == 2 ? out[0].aliases : 0, n == 2 ? out[1].aliases : 0);
     for (size_t cut = 0; cut < alen; cut++)                /* every truncation is rejected, never read past */
         if (clip_parse(arch, cut, out, 4) >= 0 && cut != 0) bad++;
     CHECK(bad == 0, "clip archive truncations accepted: %d", bad);
@@ -329,6 +331,8 @@ static void test_clip(void)
     inflater_init(&inf);
     CHECK(inflater_run(&inf, z, zlen, 200000, &dec, &declen, NULL) && declen == 200000 && !memcmp(dec, big, 200000),
           "stored zlib round trip");
+    CHECK(zlen > 7 && z[0] == 0x78 && z[1] == 0xDA && !memcmp(z + zlen - 5, "\x00\x00\x00\xff\xff", 5),
+          "stored zlib framed like Apple's viewer (sync flush, no final block)");
     inflater_free(&inf);
     free(z);
     z = clip_zlib_stored(big, 0, &zlen);                   /* empty pasteboard */

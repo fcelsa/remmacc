@@ -19,7 +19,7 @@ struct fsbar {
     fsbar_item items[FSBAR_MAX_ITEMS];
     wchar_t glyph[FSBAR_MAX_ITEMS][32];
     const wchar_t *tip[FSBAR_MAX_ITEMS];
-    bool checked[FSBAR_MAX_ITEMS], disabled[FSBAR_MAX_ITEMS];
+    bool checked[FSBAR_MAX_ITEMS], disabled[FSBAR_MAX_ITEMS], hidden[FSBAR_MAX_ITEMS];
     rect_t rc[FSBAR_MAX_ITEMS];
     rect_t label_rc;
     int n, dpi, w, h;
@@ -99,6 +99,17 @@ void fsbar_set_glyph(fsbar *b, int id, const wchar_t *glyph, const wchar_t *tip)
     if (b->tip[i] != tip) { b->tip[i] = tip; if (b->hover == id) b->dirty = true; }
 }
 
+void fsbar_set_visible(fsbar *b, int id, bool on)
+{
+    int i = find(b, id);
+    if (i >= 0 && b->hidden[i] == on) {
+        b->hidden[i] = !on;
+        if (!on && b->hover == id) b->hover = b->press = 0;
+        b->laid_out = false;
+        b->dirty = true;
+    }
+}
+
 void fsbar_set_label(fsbar *b, const wchar_t *text)
 {
     if (!text) text = L"";
@@ -129,7 +140,8 @@ static bool layout(fsbar *b)
     b->h = cv_s(c, BAR_H);
     for (int i = 0; i < b->n; i++) {
         int w = cv_s(c, ITEM_W);
-        if (b->items[i].kind == FSBAR_SEP) w = cv_s(c, SEP_W);
+        if (b->hidden[i]) w = 0;
+        else if (b->items[i].kind == FSBAR_SEP) w = cv_s(c, SEP_W);
         else if (b->items[i].kind == FSBAR_TEXT)
             w = MAX(w, cv_text_w(c, CV_FONT_SYMBOL, b->glyph[i], (int)wcslen(b->glyph[i])) + cv_s(c, 16));
         else if (b->items[i].kind == FSBAR_LABEL)
@@ -166,7 +178,7 @@ int fsbar_hit(fsbar *b, int x, int y)
     if (!layout(b) || x < 0 || y < 0 || x >= b->w || y >= b->h) return FSBAR_OUTSIDE;
     for (int i = 0; i < b->n; i++) {
         const rect_t *r = &b->rc[i];
-        if (b->items[i].kind != FSBAR_SEP && x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h)
+        if (b->items[i].kind != FSBAR_SEP && !b->hidden[i] && x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h)
             return b->items[i].id;
     }
     return FSBAR_BACKGROUND;
@@ -202,6 +214,7 @@ const u32 *fsbar_render(fsbar *b, int *w, int *h)
         bool hov = b->hover == it->id && !b->disabled[i], prs = hov && b->press == it->id;
         int ir = cv_s(c, ITEM_RADIUS);
         u32 fg = b->disabled[i] ? 0x59F0F0F0u : CV_TEXT;
+        if (b->hidden[i]) continue;
         if (it->kind == FSBAR_SEP) {
             cv_fill(c, (rect_t){ r.x + r.w / 2, r.y + cv_s(c, 6), 1, r.h - cv_s(c, 12) }, 0, 0x24FFFFFFu);
             continue;
@@ -214,9 +227,19 @@ const u32 *fsbar_render(fsbar *b, int *w, int *h)
         } else if (hov) {
             cv_fill(c, r, ir, prs ? CV_PRESSED : CV_HOVER);
         }
-        cv_text(c, r, it->kind == FSBAR_ICON ? CV_FONT_ICON : it->kind == FSBAR_LABEL ? CV_FONT_BAR : CV_FONT_SYMBOL,
-                b->glyph[i], -1,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE, fg);
+        if (it->kind == FSBAR_DISPLAY) {
+            /* A small monitor (screen and stand) with the display's number inside the screen. */
+            int sw = cv_s(c, 22), sh = cv_s(c, 15), gap = cv_s(c, 2), base = MAX(1, cv_s(c, 1));
+            int sx = r.x + (r.w - sw) / 2, sy = r.y + (r.h - (sh + gap + base)) / 2;
+            rect_t scr = { sx, sy, sw, sh };
+            cv_outline(c, scr, cv_s(c, 3), fg);
+            cv_fill(c, (rect_t){ sx + sw / 2 - MAX(1, cv_s(c, 1)) / 2, sy + sh, MAX(1, cv_s(c, 1)), gap }, 0, fg);
+            cv_fill(c, (rect_t){ sx + sw / 2 - cv_s(c, 5), sy + sh + gap, cv_s(c, 10), base }, 0, fg);
+            cv_text(c, scr, CV_FONT_SMALL, b->glyph[i], -1, DT_CENTER | DT_VCENTER | DT_SINGLELINE, fg);
+        } else {
+            cv_text(c, r, it->kind == FSBAR_ICON ? CV_FONT_ICON : it->kind == FSBAR_LABEL ? CV_FONT_BAR : CV_FONT_SYMBOL,
+                    b->glyph[i], -1, DT_CENTER | DT_VCENTER | DT_SINGLELINE, fg);
+        }
         if (hov && b->tip[i]) label = b->tip[i];
     }
     {

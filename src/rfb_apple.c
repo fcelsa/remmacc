@@ -106,11 +106,27 @@ bool apple_send_scaling(rfb_client *c, double factor)
 {
     u8 m[10];
     if (!(factor > 0 && factor <= 1)) factor = 1;
+    if (c->no_server_scale) factor = 1;
     m[0] = APPLE_MSG_SCALING;
     m[1] = 0;
     wr_f64(m + 2, factor);
     LOG("apple: SetServerScaling %.3f", factor);
+    c->scale_sent_ms = rfb_now_ms();
     return net_write(&c->conn, m, sizeof m);
+}
+
+/*
+ * Protocol thread. 2026-12-11, Monterey at scale 0.8: the same layout every ~1.6 s, each followed
+ * within 40-100 ms by an all-black full-screen frame (the black flashes), and empty Raw rects. The
+ * whole-screen churn also sent the flow controller into focus mode, so the password field at the
+ * lock screen updated every 1.5 s. At 1.0 Monterey does none of it: ask for 1.0 and let the PC scale.
+ */
+void apple_scaling_broken(rfb_client *c, const char *why)
+{
+    if (InterlockedExchange(&c->no_server_scale, 1)) return;
+    LOG("apple: Mac-side scaling misbehaves (%s): 1.0 from now on, the PC scales the picture", why);
+    c->cfg.server_scale = 1;
+    if (apple_send_scaling(c, 1)) flow_note_scale(c, 1);
 }
 
 bool apple_send_set_display(rfb_client *c, u32 id)
@@ -228,20 +244,86 @@ static const rfb_display *desired_display(const rfb_client *c)
     return c->ndisplays ? &c->displays[0] : NULL;
 }
 
-static bool parse_layout(rfb_client *c, const u8 *p, size_t len)
+/*
+ * Experiment (2026-11-22): on the M4, sessions with Mac-side scaling set at the lock screen stall
+ * at the unlock (5 of 5), sessions at 100% do not (2 of 2). The unlock shows up as a new layout
+ * a few seconds after 0x0b (cursor hidden while the password is typed). Tell the new agent
+ * about the scaling again, once, right then.
+ */
+static bool rescale_after_unlock(rfb_client *c)
+{
+    if (c->cfg.server_scale < 1 && c->cursor_hidden_ms > 0 && rfb_now_ms() - c->cursor_hidden_ms < 15000) {
+        c->cursor_hidden_ms = 0;
+        LOG("apple: layout right after a hidden cursor (unlock?): scaling sent again");
+        if (!apple_send_scaling(c, c->cfg.server_scale)) return false;
+    }
+    return true;
+}
+
+/* *changed: false when the layout is the one in use (Monterey repeats it every ~1.6 s). */
+static bool parse_layout(rfb_client *c, const u8 *p, size_t len, bool *changed)
 {
     int fbw, fbh, count;
     u32 cur;
     const rfb_display *want;
     char summary[256];
+    u8 sig[sizeof c->layout_sig];
+    size_t siglen = 0;
+
+    *changed = true;
 
     if (len < 0x14) return rfb_fail(c, "Layout schermi troppo corto");
     fbw = rd16(p + 6);
     fbh = rd16(p + 8);
     cur = rd32(p + 10);
     count = rd16(p + 18);
+    {   /* 2026-12-11: does a Monterey layout carry more than its displays? (it precedes every desync) */
+        static int odd;
+        if (len != 0x14 + (size_t)count * 0x38 && odd++ < 10)
+            LOG("apple: layout of %zu bytes for %d display(s) (expected %zu)", len, count, 0x14 + (size_t)count * 0x38);
+    }
     if (count < 1 || count > RFB_MAX_DISPLAYS || 0x14 + (size_t)count * 0x38 > len)
         return rfb_fail(c, "Layout schermi non valido (%d schermi, %zu byte)", count, len);
+
+    /*
+     * The same layout again: nothing to do. Monterey with Mac-side scaling sends it every ~1.6 s
+     * (2026-12-11, login window and desktop); taken as new, each one re-armed the pushes and asked
+     * for the whole screen (~114 KB), so keys waited 0.4-1.4 s behind full repaints. Compared: the
+     * picture size, the current display, each display's density, scale, id, rect and flags, and the
+     * display the user picked.
+     */
+    memcpy(sig, p + 6, 8);
+    memcpy(sig + 8, p + 18, 2);
+    wr32(sig + 10, (u32)c->want_display);
+    siglen = 14;
+    for (int i = 0; i < count; i++) {
+        const u8 *r = p + 0x14 + (size_t)i * 0x38;
+        memcpy(sig + siglen, r, 20);
+        memcpy(sig + siglen + 20, r + 28, 12);
+        siglen += 32;
+    }
+    /* Not right after a hidden cursor: an unlock can bring the same layout from a new agent, which
+       needs its pushes armed again (see rescale_after_unlock). */
+    double now = rfb_now_ms(), last = c->layout_ms;
+    c->layout_ms = now;
+    if (siglen == c->layout_sig_len && !memcmp(sig, c->layout_sig, siglen) &&
+        !(c->cursor_hidden_ms > 0 && now - c->cursor_hidden_ms < 15000)) {
+        *changed = false;
+        /*
+         * Only unprompted repeats say the scaling is broken: Monterey's come alone, every ~1.6 s.
+         * A slow Mac answers each SetServerScaling the watchdog sent again with one layout, all at
+         * once when it catches up (macOS 15 on a remote link, 2026-12-13): not a fault.
+         */
+        if (now - last >= 1000 && now - c->scale_sent_ms >= 2000 && ++c->layout_idle_same >= 3 &&
+            c->cfg.server_scale < 1)
+            apple_scaling_broken(c, "the same layout again and again, unprompted");
+        if (c->layout_same++ < 3 || c->layout_same % 100 == 0)
+            LOG("apple: the same layout again (%u this session): pushes armed again, changes only", c->layout_same);
+        flow_on_same_layout(c);
+        return rescale_after_unlock(c);
+    }
+    memcpy(c->layout_sig, sig, siglen);
+    c->layout_sig_len = siglen;
 
     c->ndisplays = 0;
     for (int i = 0; i < count; i++) {
@@ -266,18 +348,7 @@ static bool parse_layout(rfb_client *c, const u8 *p, size_t len)
     LOG("apple: layout framebuffer %dx%d, current display %s%u", fbw, fbh,
         cur == RFB_DISPLAY_ALL ? "ALL/" : "", cur);
     if (fbw > 0 && fbh > 0 && !rfb_resize_fb(c, fbw, fbh)) return false;
-
-    /*
-     * Experiment (2026-11-22): on the M4, sessions with Mac-side scaling set at the lock screen stall
-     * at the unlock (5 of 5), sessions at 100% do not (2 of 2). The unlock shows up as a new layout
-     * a few seconds after 0x0b (cursor hidden while the password is typed). Tell the new agent
-     * about the scaling again, once, right then.
-     */
-    if (c->cfg.server_scale < 1 && c->cursor_hidden_ms > 0 && rfb_now_ms() - c->cursor_hidden_ms < 15000) {
-        c->cursor_hidden_ms = 0;
-        LOG("apple: layout right after a hidden cursor (unlock?): scaling sent again");
-        if (!apple_send_scaling(c, c->cfg.server_scale)) return false;
-    }
+    if (!rescale_after_unlock(c)) return false;
 
     want = desired_display(c);
     if (!want) return true;
@@ -289,7 +360,8 @@ static bool parse_layout(rfb_client *c, const u8 *p, size_t len)
     for (int i = 0; i < c->ndisplays; i++) {
         const rfb_display *d = &c->displays[i];
         c->disp_snap[c->ndisp_snap++] = (rfb_display_info){ d->id, (d->flags & RFB_DISPLAY_MAIN) != 0,
-                                                            d->px_right - d->px_left, d->px_bottom - d->px_top, d->scale };
+                                                            d->px_right - d->px_left, d->px_bottom - d->px_top, d->scale,
+                                                            d->density };
     }
     c->disp_shown = want->id;
     ReleaseSRWLockExclusive(&c->fb_lock);
@@ -353,22 +425,30 @@ int apple_handle_rect(rfb_client *c, int x, int y, int w, int h, i32 enc, bool *
     switch (enc) {
     case RFB_ENC_APPLE_CURSORPOS:
         return 1;                                   /* no body */
-    case RFB_ENC_APPLE_DISPLAYINFO: {               /* older layout: skipped */
-        u8 hdr[10];
+    case RFB_ENC_APPLE_DISPLAYINFO: {               /* older layout: not used, logged for older macOS */
+        u8 hdr[10], body[64 * 0x1C];
+        size_t n;
         if (!rfb_read(c, hdr, 10)) return -1;
         if (rd16(hdr + 8) > 64) { rfb_fail(c, "DisplayInfo non valido"); return -1; }
-        return rfb_skip(c, (size_t)rd16(hdr + 8) * 0x1C) ? 1 : -1;
+        n = (size_t)rd16(hdr + 8) * 0x1C;
+        if (!rfb_read(c, body, n)) return -1;
+        if (log_enabled()) {
+            log_hex("apple: DisplayInfo (1101) header", hdr, sizeof hdr);
+            for (size_t i = 0; i < n; i += 0x1C) log_hex("apple: DisplayInfo (1101) display", body + i, 0x1C);
+        }
+        return 1;
     }
     case RFB_ENC_APPLE_LAYOUT: {
         u8 lb[2], *buf;
         size_t len;
+        bool changed;
         if (!rfb_read(c, lb, 2)) return -1;
         len = rd16(lb);
         buf = malloc(len ? len : 1);
         if (!buf) { rfb_fail(c, "Memoria insufficiente"); return -1; }
-        if (!rfb_read(c, buf, len) || !parse_layout(c, buf, len)) { free(buf); return -1; }
+        if (!rfb_read(c, buf, len) || !parse_layout(c, buf, len, &changed)) { free(buf); return -1; }
         free(buf);
-        *layout_changed = true;
+        if (changed) *layout_changed = true;
         return 1;
     }
     case RFB_ENC_APPLE_KEYSYMS:
@@ -434,9 +514,10 @@ bool apple_handle_message(rfb_client *c, u8 type, bool *handled)
         uncomp = rd32(h + 7);
         comp = rd32(h + 11);
         if (comp > RFB_MAX_CHUNK) return rfb_fail(c, "Appunti del Mac troppo grandi");
+        InterlockedExchange(&c->clip_mac_id, (LONG)rd32(h + 3));
         *handled = true;
         too_big = uncomp > RFB_CLIP_MAX_IN || comp > RFB_CLIP_MAX_COMP_IN;
-        LOG("apple: pasteboard data %u bytes, %u compressed (flag %u)%s", uncomp, comp, h[1],
+        LOG("apple: pasteboard data %u bytes, %u compressed (format %u, flag %u, pad %u, id %u)%s", uncomp, comp, h[0], h[1], h[2], rd32(h + 3),
             too_big ? ": over the limit, the session is reopened instead of waiting" : "");
         if (too_big) {
             /*
@@ -492,6 +573,10 @@ bool apple_handle_message(rfb_client *c, u8 type, bool *handled)
                 memcpy(data, out, outlen);
             else
                 LOG("apple: pasteboard data could not be decompressed (%s)", err ? err : "size mismatch");
+            /* How the Mac frames the stream (header and ending only, never the data): our sends copy it. */
+            LOG("apple: pasteboard stream: zlib header %02x %02x, %s%s", comp_buf[0], comp > 1 ? comp_buf[1] : 0,
+                z.stream_end ? "final block" : "no final block",
+                comp >= 4 && !memcmp(comp_buf + comp - 4, "\x00\x00\xff\xff", 4) ? ", ends in a sync flush" : "");
             inflater_free(&z);
             free(comp_buf);
         }
@@ -553,7 +638,7 @@ bool rfb_clip_send(rfb_client *c, const u8 *archive, size_t len)
     if (!(z = clip_zlib_stored(archive, len, &zlen))) return false;
     if (!(m = malloc(16 + zlen))) { free(z); return false; }
     m[0] = APPLE_MSG_PASTEBOARD; m[1] = 0; m[2] = 0; m[3] = 0;
-    wr32(m + 4, (u32)InterlockedIncrement(&c->clip_req_id));
+    wr32(m + 4, (u32)c->clip_mac_id);            /* the Mac's last id, 0 before any (noVNC-ARD) */
     wr32(m + 8, (u32)len);
     wr32(m + 12, (u32)zlen);
     memcpy(m + 16, z, zlen);
@@ -561,7 +646,7 @@ bool rfb_clip_send(rfb_client *c, const u8 *archive, size_t len)
     ok = rfb_send_gated(c, m, 16 + zlen);
     InterlockedExchange(&c->bulk_rx, 0);
     flow_note_alive(c);
-    LOG("apple: pasteboard sent, %zu bytes%s", len, ok ? "" : " (failed)");
+    LOG("apple: pasteboard sent, %zu bytes (id %u, sync-flushed stream)%s", len, (u32)c->clip_mac_id, ok ? "" : " (failed)");
     free(z);
     free(m);
     return ok;

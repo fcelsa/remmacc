@@ -577,6 +577,11 @@ Records are `u16 len | AES-128-CBC( u16 body_len | body | padding | SHA1(seq | .
 | 1103 (0x44f) | session key (record layer) |
 | 1104 (0x450) | cursor cache (id, then zlib BGRx + alpha) |
 | 1107, 1109, 1110 | vendor keysyms, keyboard source, DeviceInfo (Mac model) |
+| 0 (Raw), 0x0 at 0,0 | **Monterey only**: an all-zero rect header, then `u32 len` and `len` bytes (9 each time: `00 00 00 00 00 08 36 80 6d`), after a layout or a cursor. Meaning unknown. Read as a bodyless Raw rect, it put the stream out of step: three sessions on 2026-12-08 and 12-11 ended on the same bad header (`0,0 8x13952, enc 0x6d000000`). Since 2026-12-11 it is skipped by its length; macOS 15 and 26 never sent Raw. |
+
+**Monterey repeats its layout (1105)** every ~1.6 s, unchanged, while Mac-side scaling is below 1 (login window and desktop, 2026-12-10/11). Each one used to re-arm the pushes and ask for the whole screen (~114 KB at 1536x960), so at the login window keys showed up after 0.4–1.4 s. Since 2026-12-11 a layout identical to the one in use (picture size, current display, every display's density, scale, id, rect and flags, the display the user picked) does not count as a new layout, except within 15 s of a hidden cursor (0x0b), where an unlock may bring the same layout from a new agent. Ignoring it altogether froze the picture at the login window for 20–30 s (22:48 test): after each repeat Monterey waits for the pushes to be armed again. So a repeat re-arms the pushes and asks for the changes only (incremental), without the full repaint.
+
+**Monterey's Mac-side scaling is broken** (22:55 test, scale 0.8): within 40–100 ms of each repeated layout the Mac sends an all-black full-screen 1011 frame, then repaints. These are the black flashes. The whole-screen churn also put the flow controller in focus mode, so the password field at the lock screen updated every 1.5 s and typing seemed dead. At 1.0 Monterey sends no repeated layouts, no black frames and no empty Raw rects. Since 2026-12-11 the client falls back to 1.0 (`apple_scaling_broken`) after an empty Raw rect or the third repeated layout while scaled, and the PC scales the picture; the fallback holds across reconnects of the same session. Monterey is also recognised from the start: its extended ServerInit has flags `0x02` (macOS 26: `0x52`), and without bits `0x50` the client asks for 1.0 from the prelude on, so even the first seconds do not flash. Provisional until macOS 13 and 14 are checked; macOS 15 (M1, 2026-12-13) has flags `0x52` like macOS 26. On that macOS 15 session the repeat rule fired by mistake: over a remote link the Mac took 3–20 s to apply a new scale, the watchdog sent SetServerScaling again every 1.5 s, and the Mac answered each one with a layout, all at once when it caught up. Since then only unprompted repeats count (≥ 1 s after the previous layout and ≥ 2 s after any SetServerScaling), as Monterey's are.
 
 ### 3.4 Apple client messages
 | Code | Purpose |
@@ -610,6 +615,22 @@ On 3.889 the right and middle buttons are swapped compared with standard RFB (0x
      - `u32 count`;
      - then, per flavour: `u32 uti_len, uti, u32 reserved, u32 alias_count, (u32 len, key, u32 len, value) × alias_count, u32 data_len, data`.
    - Text is `public.utf8-plain-text`. The Mac may add `public.utf16-plain-text` (big-endian) and `com.apple.traditional-mac-plain-text`.
+   - **Monterey (macOS 12) and aliases, 2026-12-08 / 12-10:**
+     - Monterey never answered our archives with cmd 2: three sends (text 336 bytes, image 135 KB twice), no acknowledgement and no change on the Mac. macOS 26 acknowledges within ~0.25 s.
+     - Monterey and macOS 26 send the same archive structure. `reserved` is always 0, and every standard flavour carries aliases, in this order:
+       - `public.utf8-plain-text`: `com.apple.ostype`, `com.apple.nspboard-type` (18 bytes), `public.mime-type` (24);
+       - `public.rtf`: ostype, mime-type (8), nspboard-type (42), `public.filename-extension` (3);
+       - `public.png`: ostype, mime-type (9), nspboard-type (25), filename-extension (3);
+       - `public.html`: ostype, mime-type (9), nspboard-type (26), filename-extension (4);
+       - `public.utf16-plain-text`: ostype, mime-type (25); `com.apple.traditional-mac-plain-text`: ostype only.
+     - The lengths match Apple's names: `NSStringPboardType`, `text/plain;charset=utf-8`, `text/rtf`, `NeXT Rich Text Format v1.0 pasteboard type`, `image/png`, `Apple PNG pasteboard type`, `text/html`, `Apple HTML pasteboard type`.
+     - **Since 2026-12-10 our archives carry the same aliases** (`clip.c`, `ALIASES`). The OSTypes (`utf8`, `RTF `, `PNGf`, `HTML`) come from Apple's type declarations; the log now prints the Mac's own alias values (type names only, never content) to confirm them.
+     - **2026-12-11: aliases confirmed, not enough.** The Mac's alias values are exactly ours (`utf8`, `TEXT`, `utxt`, `ut16`, `RTF `, the names above). macOS 26 still acknowledges our archive with aliases; Monterey still acknowledged none of four.
+     - Other clients, read 2026-12-11:
+       - noVNC-ARD (`ard/ard-patch.js`): one `public.utf8-plain-text` flavour, no aliases; bytes 4–7 echo the id of the Mac's last 0x1f (0 before any); ViewerInfo claims app 6.1.0 on macOS 15.0.0.
+       - zDesk's `docs/apple-vnc-889.md` (measured on macOS 26 only): Apple's viewer compresses at level 9 with **one sync flush**; "the Mac ignores bytes 4–7" of the viewer's 0x1f; MiscStatus needs ViewerInfo bit 20.
+     - **Since 2026-12-11 our 0x1f copies Apple's viewer**: level-9 zlib header, stored blocks never final, ending in a sync flush (no final block, no Adler-32), and bytes 4–7 echo the Mac's last id. The log prints how the Mac frames its own stream (zlib header, final block or sync flush) to confirm.
+     - **Verified 2026-12-11, 22:09–22:14: Monterey now takes our pasteboards** (text 197–212 bytes, a 1 MB image), acknowledged in 0.2–2.3 s; copy and paste work both ways. Monterey frames its own streams the same way: header `78 da`, no final block, ending in a sync flush. The id echo changed at the same time, so either change may have been the one Monterey needed; both copy Apple's viewer and stay.
    - **Images are not described by any source.** `public.png` (and `public.tiff` from some apps) are expected and need checking live.
    - **File transfer is not documented** for Screen Sharing's RFB stream. Known traces:
      - server message 0x20 (drag event: `u32 id, u32 extra_len, extra`), which nobody has decoded;

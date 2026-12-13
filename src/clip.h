@@ -21,6 +21,10 @@ typedef struct clip_flavor {
     char uti[128];
     const u8 *data;     /* points into the archive */
     u32 len;
+    u32 reserved;       /* as parsed (clip_build writes 0) */
+    u32 aliases;        /* as parsed: alias pairs at alias_p, alias_len bytes (clip_build writes the Mac's own set) */
+    const u8 *alias_p;
+    u32 alias_len;
 } clip_flavor;
 
 /* Returns the number of flavours (0..max), or -1 if the archive is malformed. */
@@ -32,7 +36,7 @@ u8 *clip_build(const clip_flavor *f, int n, size_t *outlen);
 /* Plain text -> minimal RTF (for apps that ask for RTF when the Mac only had text). Caller frees. */
 char *clip_rtf_from_text(const wchar_t *w, size_t max_bytes, size_t *outlen);
 
-/* zlib stream of stored deflate blocks: valid for any inflater, no compressor needed. Caller frees. */
+/* zlib stream of stored deflate blocks ending in a sync flush, as Apple's viewer frames it (no compressor needed). Caller frees. */
 u8 *clip_zlib_stored(const u8 *src, size_t n, size_t *outlen);
 
 /* Text: Mac UTF-8 with \n  <->  Windows UTF-16 with \r\n. Caller frees; NULL on invalid input. */
